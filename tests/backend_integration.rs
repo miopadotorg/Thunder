@@ -727,6 +727,63 @@ fn test_folder_color_store_and_sdf_icon() {
     assert!(dot[dot_mid + 2] > dot[dot_mid]); // blue > red
 }
 
+#[tokio::test]
+async fn test_undo_redo_history_mkdir_rename_move_and_trash() {
+    use thunder_fm::fs::history::{UndoEntry, UndoHistory};
+    use thunder_fm::fs::trash::{empty_trash, move_to_trash};
+
+    let tmp = TempDir::new().unwrap();
+    let history = UndoHistory::new();
+
+    // Mkdir undo/redo
+    let d = tmp.path().join("new_dir");
+    std::fs::create_dir(&d).unwrap();
+    history.push(UndoEntry::Mkdir { path: d.clone() });
+    let (lbl, _) = history.undo().await.unwrap().unwrap();
+    assert_eq!(lbl, "Create Folder");
+    assert!(!d.exists());
+    history.redo().await.unwrap().unwrap();
+    assert!(d.exists());
+
+    // Rename undo/redo
+    let a = tmp.path().join("alpha.txt");
+    let b = tmp.path().join("beta.txt");
+    std::fs::write(&a, b"data").unwrap();
+    std::fs::rename(&a, &b).unwrap();
+    history.push(UndoEntry::Rename {
+        from: a.clone(),
+        to: b.clone(),
+    });
+    history.undo().await.unwrap().unwrap();
+    assert!(a.exists() && !b.exists());
+    history.redo().await.unwrap().unwrap();
+    assert!(b.exists() && !a.exists());
+
+    // Trash undo/redo + empty_trash
+    let trash_root = tmp.path().join("Trash");
+    let item = move_to_trash(&b, &trash_root).await.unwrap();
+    history.push(UndoEntry::Trash {
+        items: vec![(b.clone(), item.trash_name)],
+        trash_root: trash_root.clone(),
+    });
+    assert!(!b.exists());
+    history.undo().await.unwrap().unwrap();
+    assert!(b.exists());
+    history.redo().await.unwrap().unwrap();
+    assert!(!b.exists());
+    assert_eq!(empty_trash(&trash_root).await.unwrap(), 1);
+}
+
+#[test]
+fn test_desktop_app_scanner() {
+    use thunder_fm::fs::desktop::list_desktop_apps_sync;
+    let apps = list_desktop_apps_sync(Some("inode/directory"));
+    assert!(
+        !apps.is_empty(),
+        "Expected at least one installed Freedesktop .desktop app"
+    );
+}
+
 #[test]
 fn test_adaptive_tree_chain_selection() {
     use std::path::PathBuf;

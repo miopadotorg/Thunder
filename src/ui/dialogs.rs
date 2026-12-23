@@ -527,14 +527,102 @@ pub fn open_properties_dialog(parent: &impl IsA<Window>, entry: FileEntry, runti
     grid.attach(&label_bold("Media / EXIF:"), 0, next_row + 1, 1, 1);
     grid.attach(&media_lbl, 1, next_row + 1, 1, 1);
 
-    if let Some(target) = &entry.symlink_target {
-        grid.attach(&label_bold("Link Target:"), 0, next_row + 2, 1, 1);
-        let tl = label_left(target);
-        tl.set_selectable(true);
-        grid.attach(&tl, 1, next_row + 2, 1, 1);
-    }
+        if let Some(target) = &entry.symlink_target {
+            grid.attach(&label_bold("Link Target:"), 0, next_row + 2, 1, 1);
+            let tl = label_left(target);
+            tl.set_selectable(true);
+            grid.attach(&tl, 1, next_row + 2, 1, 1);
+        }
 
-    win.set_child(Some(&grid));
+        // Interactive chmod permissions editor (Owner / Group / Others)
+        let perm_row_base = if entry.symlink_target.is_some() {
+            next_row + 3
+        } else {
+            next_row + 2
+        };
+        let root = GtkBox::new(Orientation::Vertical, 10);
+        root.append(&grid);
+        root.append(&gtk4::Separator::new(Orientation::Horizontal));
+
+        let perm_title = label_bold("Edit Permissions (chmod)");
+        perm_title.set_margin_start(16);
+        root.append(&perm_title);
+
+        let pgrid = Grid::new();
+        pgrid.set_row_spacing(4);
+        pgrid.set_column_spacing(12);
+        pgrid.set_margin_start(16);
+        pgrid.set_margin_end(16);
+        let cur_mode = entry.mode & 0o777;
+        let bits = [
+            ("Owner", 0o400u32, 0o200u32, 0o100u32),
+            ("Group", 0o040u32, 0o020u32, 0o010u32),
+            ("Others", 0o004u32, 0o002u32, 0o001u32),
+        ];
+        let mut checks: Vec<(u32, CheckButton)> = Vec::with_capacity(9);
+        for (ri, (who, rbit, wbit, xbit)) in bits.iter().enumerate() {
+            pgrid.attach(&label_left(who), 0, ri as i32, 1, 1);
+            for (ci, (lbl, bit)) in [("Read", *rbit), ("Write", *wbit), ("Exec", *xbit)]
+                .iter()
+                .enumerate()
+            {
+                let cb = CheckButton::with_label(lbl);
+                cb.set_active(cur_mode & bit != 0);
+                pgrid.attach(&cb, (ci + 1) as i32, ri as i32, 1, 1);
+                checks.push((*bit, cb));
+            }
+        }
+        root.append(&pgrid);
+
+        let perm_bar = GtkBox::new(Orientation::Horizontal, 8);
+        perm_bar.set_halign(Align::End);
+        perm_bar.set_margin_end(16);
+        perm_bar.set_margin_bottom(12);
+        let perm_status = label_left("");
+        perm_status.add_css_class("dim-label");
+        perm_status.set_hexpand(true);
+        perm_status.set_margin_start(16);
+        let apply_perm = Button::with_label("Apply Permissions");
+        apply_perm.add_css_class("suggested-action");
+        perm_bar.append(&perm_status);
+        perm_bar.append(&apply_perm);
+        root.append(&perm_bar);
+
+        {
+            let target_path = entry.path.clone();
+            let base_type_bits = entry.mode & !0o777;
+            let rt_p = runtime.clone();
+            let st_lbl = perm_status.clone();
+            apply_perm.connect_clicked(move |_| {
+                let mut new_bits = 0u32;
+                for (bit, cb) in &checks {
+                    if cb.is_active() {
+                        new_bits |= *bit;
+                    }
+                }
+                let full_mode = base_type_bits | new_bits;
+                let p_bg = target_path.clone();
+                let (tx, rx) = async_channel::bounded(1);
+                rt_p.spawn_blocking(move || {
+                    use std::os::unix::fs::PermissionsExt;
+                    let res = std::fs::set_permissions(&p_bg, std::fs::Permissions::from_mode(full_mode))
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send_blocking(res);
+                });
+                let st_ui = st_lbl.clone();
+                glib::spawn_future_local(async move {
+                    if let Ok(res) = rx.recv().await {
+                        match res {
+                            Ok(()) => st_ui.set_text(&format!("Saved ({:04o})", new_bits)),
+                            Err(e) => st_ui.set_text(&format!("Error: {e}")),
+                        }
+                    }
+                });
+            });
+        }
+        let _ = perm_row_base;
+
+        win.set_child(Some(&root));
 
     let (tx, rx) = async_channel::bounded(1);
     let p = entry.path.clone();
@@ -839,4 +927,243 @@ pub fn open_shortcuts_dialog(parent: &impl IsA<Window>) {
     scroll.set_child(Some(&grid));
     win.set_child(Some(&scroll));
     win.present();
+}
+
+// ---------------------------------------------------------------------------
+// Open With… Dialog (Freedesktop .desktop chooser + default mime setter)
+// ---------------------------------------------------------------------------
+
+pub fn open_with_dialog(
+    parent: &impl IsA<Window>,
+    entry: FileEntry,
+    runtime: RuntimeHub,
+    on_toast: impl Fn(String) + 'static,
+) {
+    use crate::fs::desktop::{launch_desktop_app, list_desktop_apps, set_default_app_for_mime, DesktopApp};
+
+    let win = Window::builder()
+        .title(format!("Open With… — {}", entry.name))
+        .transient_for(parent)
+        .default_width(460)
+        .default_height(460)
+        .build();
+
+    let root = GtkBox::new(Orientation::Vertical, 8);
+    root.set_margin_start(14);
+    root.set_margin_end(14);
+    root.set_margin_top(14);
+    root.set_margin_bottom(14);
+
+    let search = Entry::new();
+    search.set_placeholder_text(Some("Filter applications…"));
+    root.append(&search);
+
+    let list_box = GtkBox::new(Orientation::Vertical, 3);
+    let scroll = ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&list_box));
+    root.append(&scroll);
+
+    let set_default_chk = CheckButton::with_label(&format!(
+        "Set as default application for {}",
+        entry.mime
+    ));
+    root.append(&set_default_chk);
+
+    let all_apps: Rc<RefCell<Vec<DesktopApp>>> = Rc::new(RefCell::new(Vec::new()));
+    let on_toast = Rc::new(on_toast);
+
+    let populate = {
+        let lb = list_box.clone();
+        let apps_rc = all_apps.clone();
+        let ent = entry.clone();
+        let rt = runtime.clone();
+        let chk = set_default_chk.clone();
+        let w = win.clone();
+        let toast = on_toast.clone();
+        Rc::new(move |filter: &str| {
+            while let Some(c) = lb.first_child() {
+                lb.remove(&c);
+            }
+            let q = filter.to_ascii_lowercase();
+            for app in apps_rc.borrow().iter() {
+                if !q.is_empty() && !app.name.to_ascii_lowercase().contains(&q) {
+                    continue;
+                }
+                let btn = Button::new();
+                btn.set_has_frame(false);
+                let row = GtkBox::new(Orientation::Horizontal, 8);
+                let icon = gtk4::Image::from_icon_name(if app.icon.is_empty() {
+                    "application-x-executable"
+                } else {
+                    &app.icon
+                });
+                icon.set_pixel_size(24);
+                let lbl = Label::new(Some(&app.name));
+                lbl.set_xalign(0.0);
+                lbl.set_hexpand(true);
+                row.append(&icon);
+                row.append(&lbl);
+                btn.set_child(Some(&row));
+
+                let app_c = app.clone();
+                let ent_c = ent.clone();
+                let rt_c = rt.clone();
+                let chk_c = chk.clone();
+                let w_c = w.clone();
+                let toast_c = toast.clone();
+                btn.connect_clicked(move |_| {
+                    let make_def = chk_c.is_active();
+                    let a = app_c.clone();
+                    let e = ent_c.clone();
+                    let (tx, rx) = async_channel::bounded(1);
+                    rt_c.spawn(async move {
+                        let mut msg = format!("Opened with {}", a.name);
+                        if make_def {
+                            if let Err(err) = set_default_app_for_mime(&a.desktop_id, &e.mime).await {
+                                msg = format!("Default failed: {err}");
+                            }
+                        }
+                        if let Err(err) = launch_desktop_app(&a, &e.path).await {
+                            msg = format!("Launch failed: {err}");
+                        }
+                        let _ = tx.send(msg).await;
+                    });
+                    let tc = toast_c.clone();
+                    let wc = w_c.clone();
+                    glib::spawn_future_local(async move {
+                        if let Ok(msg) = rx.recv().await {
+                            tc(msg);
+                        }
+                        wc.close();
+                    });
+                });
+                lb.append(&btn);
+            }
+        })
+    };
+
+    {
+        let pop = populate.clone();
+        search.connect_changed(move |e| pop(&e.text()));
+    }
+
+    let (tx, rx) = async_channel::bounded(1);
+    let mime = entry.mime.clone();
+    runtime.spawn(async move {
+        let _ = tx.send(list_desktop_apps(Some(mime)).await).await;
+    });
+    glib::spawn_future_local(async move {
+        if let Ok(list) = rx.recv().await {
+            *all_apps.borrow_mut() = list;
+            populate("");
+        }
+    });
+
+    win.set_child(Some(&root));
+    win.present();
+}
+
+// ---------------------------------------------------------------------------
+// Connect to Server Dialog (GVfs: sftp://, smb://, nfs://, ftp://, mtp://)
+// ---------------------------------------------------------------------------
+
+pub fn open_connect_server_dialog(
+    parent: &impl IsA<Window>,
+    runtime: RuntimeHub,
+    on_mounted: impl Fn(Option<std::path::PathBuf>) + 'static,
+    on_toast: impl Fn(String) + 'static,
+) {
+    let win = Window::builder()
+        .title("Connect to Server")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(440)
+        .resizable(false)
+        .build();
+
+    let root = GtkBox::new(Orientation::Vertical, 10);
+    root.set_margin_start(16);
+    root.set_margin_end(16);
+    root.set_margin_top(16);
+    root.set_margin_bottom(16);
+
+    let hint = label_left("Examples: sftp://user@host/path  •  smb://server/share  •  mtp://");
+    hint.add_css_class("dim-label");
+    hint.set_wrap(true);
+    root.append(&hint);
+
+    let entry = Entry::new();
+    entry.set_placeholder_text(Some("sftp://server/path"));
+    root.append(&entry);
+
+    let status = label_left("");
+    status.add_css_class("dim-label");
+    root.append(&status);
+
+    let btns = GtkBox::new(Orientation::Horizontal, 8);
+    btns.set_halign(Align::End);
+    let cancel_btn = Button::with_label("Cancel");
+    let connect_btn = Button::with_label("Connect");
+    connect_btn.add_css_class("suggested-action");
+    btns.append(&cancel_btn);
+    btns.append(&connect_btn);
+    root.append(&btns);
+
+    let on_mounted = Rc::new(on_mounted);
+    let on_toast = Rc::new(on_toast);
+
+    let do_connect = {
+        let e = entry.clone();
+        let st = status.clone();
+        let rt = runtime.clone();
+        let w = win.clone();
+        let om = on_mounted.clone();
+        let ot = on_toast.clone();
+        move || {
+            let uri = e.text().trim().to_string();
+            if uri.is_empty() {
+                return;
+            }
+            st.set_text("Mounting via GVfs…");
+            let (tx, rx) = async_channel::bounded(1);
+            rt.spawn(async move {
+                let res = crate::fs::mounts::gio_mount_uri(&uri).await;
+                let _ = tx.send(res).await;
+            });
+            let st_ui = st.clone();
+            let w_ui = w.clone();
+            let om_ui = om.clone();
+            let ot_ui = ot.clone();
+            glib::spawn_future_local(async move {
+                if let Ok(res) = rx.recv().await {
+                    match res {
+                        Ok(mp) => {
+                            ot_ui("Server mounted via GVfs".into());
+                            om_ui(mp);
+                            w_ui.close();
+                        }
+                        Err(err) => st_ui.set_text(&format!("Mount failed: {err}")),
+                    }
+                }
+            });
+        }
+    };
+
+    {
+        let c = do_connect.clone();
+        entry.connect_activate(move |_| c());
+    }
+    {
+        let c = do_connect;
+        connect_btn.connect_clicked(move |_| c());
+    }
+    {
+        let w = win.clone();
+        cancel_btn.connect_clicked(move |_| w.close());
+    }
+
+    win.set_child(Some(&root));
+    win.present();
+    entry.grab_focus();
 }

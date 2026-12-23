@@ -12,6 +12,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{oneshot, Notify};
 
 use crate::error::{Result, ThunderError};
+use crate::fs::history::{UndoEntry, UndoHistory};
 use crate::fs::trash::move_to_trash;
 
 const COPY_BUF_SIZE: usize = 256 * 1024; // 256 KiB async buffer
@@ -177,6 +178,7 @@ pub struct FileOpsManager {
     events_tx: async_channel::Sender<OpsEvent>,
     events_rx: async_channel::Receiver<OpsEvent>,
     default_conflict_policy: Arc<Mutex<Option<ConflictAction>>>,
+    pub history: Arc<UndoHistory>,
 }
 
 impl FileOpsManager {
@@ -189,6 +191,7 @@ impl FileOpsManager {
             events_tx,
             events_rx,
             default_conflict_policy: Arc::new(Mutex::new(None)),
+            history: Arc::new(UndoHistory::new()),
         }
     }
 
@@ -238,9 +241,10 @@ impl FileOpsManager {
 
         let tx = self.events_tx.clone();
         let controls = self.controls.clone();
+        let history = self.history.clone();
 
         self.handle.spawn(async move {
-            let res = run_job(job_id, op, ctrl.clone(), initial_policy, tx.clone()).await;
+            let res = run_job(job_id, op, ctrl.clone(), initial_policy, tx.clone(), history).await;
             controls.lock().remove(&job_id);
             if let Err(err) = res {
                 let status = if matches!(err, ThunderError::Cancelled) {
@@ -395,6 +399,7 @@ async fn run_job(
     ctrl: JobControl,
     initial_policy: Option<ConflictAction>,
     tx: async_channel::Sender<OpsEvent>,
+    history: Arc<UndoHistory>,
 ) -> Result<()> {
     let mut tracker = JobTracker::new(job_id, op.title(), tx.clone(), initial_policy);
     tracker.emit(JobStatus::Running, true).await;
@@ -406,6 +411,7 @@ async fn run_job(
             tokio::fs::create_dir_all(&path)
                 .await
                 .map_err(|e| ThunderError::from_io(&path, e))?;
+            history.push(UndoEntry::Mkdir { path: path.clone() });
             tracker.files_done = 1;
             if let Some(p) = path.parent() {
                 let _ = tx.send(OpsEvent::DirDirty(p.to_path_buf())).await;
@@ -454,6 +460,10 @@ async fn run_job(
             tokio::fs::rename(&from, &to)
                 .await
                 .map_err(|e| ThunderError::from_io(&from, e))?;
+            history.push(UndoEntry::Rename {
+                from: from.clone(),
+                to: to.clone(),
+            });
             tracker.files_done = 1;
             if let Some(p) = to.parent() {
                 let _ = tx.send(OpsEvent::DirDirty(p.to_path_buf())).await;
@@ -464,6 +474,7 @@ async fn run_job(
             trash_root,
         } => {
             tracker.files_total = targets.len();
+            let mut trashed = Vec::new();
             for t in &targets {
                 if !ctrl.wait_if_paused().await {
                     return Err(ThunderError::Cancelled);
@@ -472,12 +483,19 @@ async fn run_job(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                move_to_trash(t, &trash_root).await?;
+                let item = move_to_trash(t, &trash_root).await?;
+                trashed.push((item.original_path, item.trash_name));
                 tracker.files_done += 1;
                 if let Some(p) = t.parent() {
                     let _ = tx.send(OpsEvent::DirDirty(p.to_path_buf())).await;
                 }
                 tracker.emit(JobStatus::Running, false).await;
+            }
+            if !trashed.is_empty() {
+                history.push(UndoEntry::Trash {
+                    items: trashed,
+                    trash_root,
+                });
             }
         }
         FileOpKind::Delete { targets } => {
@@ -515,12 +533,17 @@ async fn run_job(
             tracker.bytes_total = total_bytes;
             tracker.emit(JobStatus::Running, true).await;
 
+            let mut created = Vec::new();
             for src in &sources {
                 let name = src
                     .file_name()
                     .ok_or_else(|| ThunderError::Config("Source has no file name".into()))?;
                 let dst = dest_dir.join(name);
                 copy_item_async(src, &dst, &ctrl, &mut tracker).await?;
+                created.push(dst);
+            }
+            if !created.is_empty() {
+                history.push(UndoEntry::Copy { created });
             }
             let _ = tx.send(OpsEvent::DirDirty(dest_dir)).await;
         }
@@ -530,6 +553,7 @@ async fn run_job(
             tracker.bytes_total = total_bytes;
             tracker.emit(JobStatus::Running, true).await;
 
+            let mut moved_pairs = Vec::new();
             for src in &sources {
                 if !ctrl.wait_if_paused().await {
                     return Err(ThunderError::Cancelled);
@@ -571,6 +595,7 @@ async fn run_job(
                 tracker.current_item = name.to_string_lossy().into_owned();
                 match tokio::fs::rename(src, &dst).await {
                     Ok(()) => {
+                        moved_pairs.push((src.clone(), dst.clone()));
                         tracker.files_done += 1;
                         if !is_dir {
                             tracker.bytes_done += src_meta.len();
@@ -588,6 +613,7 @@ async fn run_job(
                                 .await
                                 .map_err(|re| ThunderError::from_io(src, re))?;
                         }
+                        moved_pairs.push((src.clone(), dst.clone()));
                     }
                     Err(e) => return Err(ThunderError::from_io(src, e)),
                 }
@@ -596,6 +622,9 @@ async fn run_job(
                     let _ = tx.send(OpsEvent::DirDirty(p.to_path_buf())).await;
                 }
                 tracker.emit(JobStatus::Running, false).await;
+            }
+            if !moved_pairs.is_empty() {
+                history.push(UndoEntry::Move { pairs: moved_pairs });
             }
             let _ = tx.send(OpsEvent::DirDirty(dest_dir)).await;
         }

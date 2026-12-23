@@ -150,31 +150,49 @@ fn load_or_generate_sync(
         }
     }
 
-    // Header-only dimension check before decoding to guard against decompression bombs.
-    let dims = ImageReader::open(source)
-        .map_err(|e| ThunderError::Thumbnail(e.to_string()))?
-        .with_guessed_format()
-        .map_err(|e| ThunderError::Thumbnail(e.to_string()))?
-        .into_dimensions()
-        .map_err(|e| ThunderError::Thumbnail(e.to_string()))?;
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
 
-    if dims.0 == 0
-        || dims.1 == 0
-        || dims.0 > cfg.max_dimension
-        || dims.1 > cfg.max_dimension
-    {
-        return Err(ThunderError::Thumbnail(format!(
-            "Image dimensions {}x{} exceed sandbox limit {}",
-            dims.0, dims.1, cfg.max_dimension
-        )));
-    }
+    let is_video = matches!(
+        ext.as_str(),
+        "mp4" | "m4v" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv"
+    );
+    let is_pdf = ext == "pdf";
 
-    let decoded = ImageReader::open(source)
-        .map_err(|e| ThunderError::Thumbnail(e.to_string()))?
-        .with_guessed_format()
-        .map_err(|e| ThunderError::Thumbnail(e.to_string()))?
-        .decode()
-        .map_err(|e| ThunderError::Thumbnail(e.to_string()))?;
+    let decoded = if is_video {
+        generate_video_thumbnail(source, cfg.target_size)?
+    } else if is_pdf {
+        generate_pdf_thumbnail(source, cfg.target_size)?
+    } else {
+        // Header-only dimension check before decoding to guard against decompression bombs.
+        let dims = ImageReader::open(source)
+            .map_err(|e| ThunderError::Thumbnail(e.to_string()))?
+            .with_guessed_format()
+            .map_err(|e| ThunderError::Thumbnail(e.to_string()))?
+            .into_dimensions()
+            .map_err(|e| ThunderError::Thumbnail(e.to_string()))?;
+
+        if dims.0 == 0
+            || dims.1 == 0
+            || dims.0 > cfg.max_dimension
+            || dims.1 > cfg.max_dimension
+        {
+            return Err(ThunderError::Thumbnail(format!(
+                "Image dimensions {}x{} exceed sandbox limit {}",
+                dims.0, dims.1, cfg.max_dimension
+            )));
+        }
+
+        ImageReader::open(source)
+            .map_err(|e| ThunderError::Thumbnail(e.to_string()))?
+            .with_guessed_format()
+            .map_err(|e| ThunderError::Thumbnail(e.to_string()))?
+            .decode()
+            .map_err(|e| ThunderError::Thumbnail(e.to_string()))?
+    };
 
     let thumb = decoded.resize(cfg.target_size, cfg.target_size, FilterType::Triangle);
 
@@ -197,6 +215,80 @@ fn load_or_generate_sync(
         rgba: rgba.into_raw(),
         cache_hit: false,
     })
+}
+
+fn generate_video_thumbnail(source: &Path, target_size: u32) -> Result<image::DynamicImage> {
+    let tmp_png = std::env::temp_dir().join(format!(
+        "thunder-vthumb-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let size_arg = target_size.to_string();
+    let ok = std::process::Command::new("ffmpegthumbnailer")
+        .args(["-i"])
+        .arg(source)
+        .args(["-o"])
+        .arg(&tmp_png)
+        .args(["-s", &size_arg])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !ok {
+        let _ = std::process::Command::new("ffmpeg")
+            .args(["-y", "-ss", "00:00:01", "-i"])
+            .arg(source)
+            .args(["-frames:v", "1", "-vf", &format!("scale={target_size}:-1")])
+            .arg(&tmp_png)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
+    let img = image::open(&tmp_png).map_err(|e| ThunderError::Thumbnail(e.to_string()));
+    let _ = std::fs::remove_file(&tmp_png);
+    img
+}
+
+fn generate_pdf_thumbnail(source: &Path, target_size: u32) -> Result<image::DynamicImage> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let prefix = std::env::temp_dir().join(format!(
+        "thunder-pthumb-{}-{stamp}",
+        std::process::id()
+    ));
+    let status = std::process::Command::new("pdftoppm")
+        .args([
+            "-png",
+            "-singlefile",
+            "-f",
+            "1",
+            "-l",
+            "1",
+            "-scale-to",
+            &target_size.to_string(),
+        ])
+        .arg(source)
+        .arg(&prefix)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| ThunderError::Thumbnail(e.to_string()))?;
+    let png_path = prefix.with_extension("png");
+    if !status.success() {
+        let _ = std::fs::remove_file(&png_path);
+        return Err(ThunderError::Thumbnail("pdftoppm failed".into()));
+    }
+    let img = image::open(&png_path).map_err(|e| ThunderError::Thumbnail(e.to_string()));
+    let _ = std::fs::remove_file(&png_path);
+    img
 }
 
 pub fn file_uri_for(path: &Path) -> String {

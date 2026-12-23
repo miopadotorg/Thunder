@@ -28,7 +28,7 @@ use crate::fs::search::{fuzzy_score, recursive_search_async, SearchEvent};
 use crate::fs::watcher::{watch_directory, WatchEvent};
 use crate::fs::{compare_entries, DiskUsage, FileEntry, FileKind, SortColumn, SortOrder};
 use crate::runtime::RuntimeHub;
-use crate::ui::dialogs::{open_bulk_renamer, open_properties_dialog};
+use crate::ui::dialogs::{open_bulk_renamer, open_properties_dialog, open_with_dialog};
 use crate::ui::file_object::ThunderFileObject;
 use crate::ui::pathbar::{PathBar, PathBarAction};
 use crate::ui::{make_swatch_button, FolderIconCache};
@@ -500,6 +500,29 @@ impl FilePane {
             });
         }
         pane.view_stack.add_controller(rclick);
+
+        // External cross-app Drag & Drop (accept files dropped from browsers, Thunar, other panes)
+        let file_drop = DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY | gdk::DragAction::MOVE);
+        {
+            let p = pane.clone();
+            file_drop.connect_drop(move |_, value, _, _| {
+                let Ok(file_list) = value.get::<gdk::FileList>() else {
+                    return false;
+                };
+                let sources: Vec<PathBuf> = file_list
+                    .files()
+                    .into_iter()
+                    .filter_map(|gf| gf.path())
+                    .collect();
+                if sources.is_empty() {
+                    return false;
+                }
+                let dest_dir = p.current_dir();
+                p.runtime.ops.submit(FileOpKind::Copy { sources, dest_dir });
+                true
+            });
+        }
+        pane.view_stack.add_controller(file_drop);
 
         // Filter bar wiring
         {
@@ -1306,6 +1329,21 @@ impl FilePane {
         }
 
         if selected.len() == 1 {
+            if !selected[0].is_dir {
+                let p_ow = self.clone();
+                let ent_ow = selected[0].clone();
+                add_item(
+                    "Open With…",
+                    Box::new(move || {
+                        if let Some(win) = p_ow.widget.root().and_downcast::<gtk4::Window>() {
+                            let sig = p_ow.on_signal.clone();
+                            open_with_dialog(&win, ent_ow.clone(), p_ow.runtime.clone(), move |msg| {
+                                sig(PaneSignal::Toast(msg));
+                            });
+                        }
+                    }),
+                );
+            }
             let p_prop = self.clone();
             let ent = selected[0].clone();
             add_item(
@@ -1314,6 +1352,66 @@ impl FilePane {
                     if let Some(win) = p_prop.widget.root().and_downcast::<gtk4::Window>() {
                         open_properties_dialog(&win, ent.clone(), p_prop.runtime.clone());
                     }
+                }),
+            );
+        }
+
+        // Trash management quick actions when browsing Trash
+        let trash_files = self.xdg.trash_dir.join("files");
+        if self.current_dir() == trash_files {
+            menu.append(&gtk4::Separator::new(Orientation::Horizontal));
+            if !selected.is_empty() {
+                let rt_r = self.runtime.clone();
+                let tr_root = self.xdg.trash_dir.clone();
+                let names: Vec<String> = selected.iter().map(|e| e.name.clone()).collect();
+                let sig_r = self.on_signal.clone();
+                let pane_r = self.clone();
+                add_item(
+                    "Restore from Trash",
+                    Box::new(move || {
+                        let root = tr_root.clone();
+                        let list = names.clone();
+                        let (tx, rx) = async_channel::bounded(1);
+                        rt_r.spawn(async move {
+                            let mut ok_n = 0usize;
+                            for n in list {
+                                if crate::fs::trash::restore_from_trash(&root, &n).await.is_ok() {
+                                    ok_n += 1;
+                                }
+                            }
+                            let _ = tx.send(ok_n).await;
+                        });
+                        let sig_ui = sig_r.clone();
+                        let pane_ui = pane_r.clone();
+                        glib::spawn_future_local(async move {
+                            if let Ok(n) = rx.recv().await {
+                                sig_ui(PaneSignal::Toast(format!("Restored {n} item(s)")));
+                                pane_ui.reload();
+                            }
+                        });
+                    }),
+                );
+            }
+            let rt_e = self.runtime.clone();
+            let tr_root_e = self.xdg.trash_dir.clone();
+            let sig_e = self.on_signal.clone();
+            let pane_e = self.clone();
+            add_item(
+                "Empty Trash",
+                Box::new(move || {
+                    let root = tr_root_e.clone();
+                    let (tx, rx) = async_channel::bounded(1);
+                    rt_e.spawn(async move {
+                        let _ = tx.send(crate::fs::trash::empty_trash(&root).await).await;
+                    });
+                    let sig_ui = sig_e.clone();
+                    let pane_ui = pane_e.clone();
+                    glib::spawn_future_local(async move {
+                        if let Ok(Ok(n)) = rx.recv().await {
+                            sig_ui(PaneSignal::Toast(format!("Emptied {n} item(s) from Trash")));
+                            pane_ui.reload();
+                        }
+                    });
                 }),
             );
         }
@@ -1441,7 +1539,7 @@ fn request_thumbnail_async(
     icon: Image,
     runtime: &RuntimeHub,
 ) {
-    if !entry.is_image() || entry.kind == FileKind::BrokenSymlink {
+    if !entry.supports_thumbnail() || entry.kind == FileKind::BrokenSymlink {
         return;
     }
     if runtime.mounts.is_remote_path(&entry.path) {

@@ -21,8 +21,8 @@ use crate::fs::ops::{FileOpKind, JobProgress, JobStatus, OpsEvent};
 use crate::fs::{format_bytes, SortColumn, SortOrder};
 use crate::runtime::RuntimeHub;
 use crate::ui::dialogs::{
-    open_bulk_renamer, open_conflict_dialog, open_custom_actions_dialog, open_shortcuts_dialog,
-    open_text_prompt, rebuild_jobs_popover,
+    open_bulk_renamer, open_conflict_dialog, open_connect_server_dialog,
+    open_custom_actions_dialog, open_shortcuts_dialog, open_text_prompt, rebuild_jobs_popover,
 };
 use crate::ui::inspector::{InspectorAction, PreviewInspector};
 use crate::ui::pane::{FilePane, PaneSignal};
@@ -239,6 +239,9 @@ impl ThunderWindow {
                                 display.clipboard().set_text(&s);
                             }
                             tw.set_toast(&format!("Copied path: {s}"));
+                        }
+                        SidebarAction::ConnectServer => {
+                            tw.open_connect_server();
                         }
                         SidebarAction::FolderColorsChanged => {
                             tw.refresh_all_folder_colors();
@@ -636,6 +639,14 @@ impl ThunderWindow {
                     let dir = t.active_pane().current_dir();
                     t.sidebar.add_bookmark(&dir);
                     t.set_toast(&format!("Bookmarked {}", dir.display()));
+                    return glib::Propagation::Stop;
+                }
+                if ctrl && shift && (key == gdk::Key::Z || key == gdk::Key::z) {
+                    t.trigger_redo();
+                    return glib::Propagation::Stop;
+                }
+                if ctrl && (key == gdk::Key::z || key == gdk::Key::Z) && !typing {
+                    t.trigger_undo();
                     return glib::Propagation::Stop;
                 }
                 if ctrl && (key == gdk::Key::r || key == gdk::Key::R) {
@@ -1153,6 +1164,15 @@ impl ThunderWindow {
                 t.prompt_new_file();
             });
         }
+        let connect_btn = menu_action_btn("Connect to Server…");
+        {
+            let t = self.clone();
+            let pop = popover.clone();
+            connect_btn.connect_clicked(move |_| {
+                pop.popdown();
+                t.open_connect_server();
+            });
+        }
         let actions_btn = menu_action_btn("Custom Actions…");
         {
             let t = self.clone();
@@ -1172,6 +1192,7 @@ impl ThunderWindow {
             });
         }
         root.append(&new_file_btn);
+        root.append(&connect_btn);
         root.append(&actions_btn);
         root.append(&shortcuts_btn);
 
@@ -1218,6 +1239,78 @@ impl ThunderWindow {
             }
         };
         self.runtime.ops.submit(op);
+    }
+
+    fn open_connect_server(&self) {
+        let tw = self.clone();
+        let tw2 = self.clone();
+        open_connect_server_dialog(
+            &self.window,
+            self.runtime.clone(),
+            move |mp| {
+                tw.sidebar.refresh_mounts();
+                if let Some(path) = mp {
+                    tw.active_pane().navigate_to(path, true);
+                }
+            },
+            move |msg| tw2.set_toast(&msg),
+        );
+    }
+
+    fn trigger_undo(&self) {
+        let rt = self.runtime.clone();
+        let hist = rt.ops.history.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(hist.undo().await).await;
+        });
+        let tw = self.clone();
+        glib::spawn_future_local(async move {
+            match rx.recv().await {
+                Ok(Ok(Some((label, dirty)))) => {
+                    for d in dirty {
+                        if tw.left_pane.current_dir() == d {
+                            tw.left_pane.reload();
+                        }
+                        if tw.right_pane.widget.is_visible() && tw.right_pane.current_dir() == d {
+                            tw.right_pane.reload();
+                        }
+                    }
+                    tw.set_toast(&format!("Undid {label}"));
+                }
+                Ok(Ok(None)) => tw.set_toast("Nothing to undo"),
+                Ok(Err(e)) => tw.set_toast(&format!("Undo failed: {e}")),
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn trigger_redo(&self) {
+        let rt = self.runtime.clone();
+        let hist = rt.ops.history.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        rt.spawn(async move {
+            let _ = tx.send(hist.redo().await).await;
+        });
+        let tw = self.clone();
+        glib::spawn_future_local(async move {
+            match rx.recv().await {
+                Ok(Ok(Some((label, dirty)))) => {
+                    for d in dirty {
+                        if tw.left_pane.current_dir() == d {
+                            tw.left_pane.reload();
+                        }
+                        if tw.right_pane.widget.is_visible() && tw.right_pane.current_dir() == d {
+                            tw.right_pane.reload();
+                        }
+                    }
+                    tw.set_toast(&format!("Redid {label}"));
+                }
+                Ok(Ok(None)) => tw.set_toast("Nothing to redo"),
+                Ok(Err(e)) => tw.set_toast(&format!("Redo failed: {e}")),
+                Err(_) => {}
+            }
+        });
     }
 
     fn prompt_new_folder(&self) {

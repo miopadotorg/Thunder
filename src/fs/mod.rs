@@ -1,5 +1,7 @@
 // src/fs/mod.rs — Core filesystem domain types and zero-allocation formatters
 pub mod archive;
+pub mod desktop;
+pub mod history;
 pub mod mime;
 pub mod mounts;
 pub mod ops;
@@ -69,6 +71,18 @@ pub struct FileEntry {
 impl FileEntry {
     pub fn is_image(&self) -> bool {
         !self.is_dir && self.mime.starts_with("image/")
+    }
+
+    pub fn is_video(&self) -> bool {
+        !self.is_dir && self.mime.starts_with("video/")
+    }
+
+    pub fn is_pdf(&self) -> bool {
+        !self.is_dir && self.mime == "application/pdf"
+    }
+
+    pub fn supports_thumbnail(&self) -> bool {
+        self.is_image() || self.is_video() || self.is_pdf()
     }
 
     pub fn is_archive(&self) -> bool {

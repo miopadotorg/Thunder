@@ -30,6 +30,7 @@ pub enum SidebarAction {
     Navigate(PathBuf),
     OpenInNewTab(PathBuf),
     CopyPath(PathBuf),
+    ConnectServer,
     FolderColorsChanged,
 }
 
@@ -437,15 +438,25 @@ impl Sidebar {
     pub fn refresh_mounts(&self) {
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.mounts.refresh_detached(tx);
+        let (rtx, rrx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let _ = rtx
+                .send(crate::fs::mounts::list_unmounted_removable().await)
+                .await;
+        });
         let sb = self.clone();
         glib::spawn_future_local(async move {
-            if let Ok(mounts) = rx.recv().await {
-                sb.populate_mounts(mounts);
-            }
+            let mounts = rx.recv().await.unwrap_or_default();
+            let unmounted = rrx.recv().await.unwrap_or_default();
+            sb.populate_mounts(mounts, unmounted);
         });
     }
 
-    fn populate_mounts(&self, mounts: Vec<MountInfo>) {
+    fn populate_mounts(
+        &self,
+        mounts: Vec<MountInfo>,
+        unmounted: Vec<crate::fs::mounts::RemovableDevice>,
+    ) {
         clear_box(&self.devices_box);
         clear_box(&self.network_box);
 
@@ -504,6 +515,68 @@ impl Sidebar {
             empty.set_margin_start(8);
             empty.set_opacity(0.5);
             self.network_box.append(&empty);
+        }
+
+        // One-click Connect to Server (GVfs: sftp://, smb://, nfs://, ftp://, mtp://)
+        let conn_btn = Button::new();
+        conn_btn.set_has_frame(false);
+        conn_btn.set_focus_on_click(false);
+        conn_btn.set_cursor_from_name(Some("pointer"));
+        conn_btn.add_css_class("thunder-sidebar-row");
+        let crow = GtkBox::new(Orientation::Horizontal, 8);
+        crow.set_halign(Align::Start);
+        crow.append(&Image::from_icon_name("list-add-symbolic"));
+        crow.append(&Label::new(Some("Connect to Server…")));
+        conn_btn.set_child(Some(&crow));
+        {
+            let act = self.on_action.clone();
+            conn_btn.connect_clicked(move |_| act(SidebarAction::ConnectServer));
+        }
+        self.network_box.append(&conn_btn);
+
+        // Unmounted removable USB drives with one-click udisksctl mount
+        for dev in unmounted {
+            let row = GtkBox::new(Orientation::Horizontal, 4);
+            let btn = Button::new();
+            btn.set_has_frame(false);
+            btn.set_focus_on_click(false);
+            btn.set_cursor_from_name(Some("pointer"));
+            btn.set_hexpand(true);
+            btn.add_css_class("thunder-sidebar-row");
+            let b_inner = GtkBox::new(Orientation::Horizontal, 8);
+            b_inner.set_halign(Align::Start);
+            b_inner.append(&Image::from_icon_name("drive-removable-media-symbolic"));
+            let label_txt = if dev.size.is_empty() {
+                dev.label.clone()
+            } else {
+                format!("{} ({})", dev.label, dev.size)
+            };
+            let lbl = Label::new(Some(&label_txt));
+            lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            b_inner.append(&lbl);
+            btn.set_child(Some(&b_inner));
+            btn.set_tooltip_text(Some(&format!("Click to mount {}", dev.dev_path)));
+
+            let sb = self.clone();
+            let dev_path = dev.dev_path.clone();
+            btn.connect_clicked(move |_| {
+                let dp = dev_path.clone();
+                let (tx, rx) = async_channel::bounded(1);
+                sb.runtime.spawn(async move {
+                    let _ = tx
+                        .send(crate::fs::mounts::udisks_mount_device(&dp).await)
+                        .await;
+                });
+                let sb_ui = sb.clone();
+                glib::spawn_future_local(async move {
+                    if let Ok(Ok(Some(mp))) = rx.recv().await {
+                        (sb_ui.on_action)(SidebarAction::Navigate(mp));
+                    }
+                    sb_ui.refresh_mounts();
+                });
+            });
+            row.append(&btn);
+            self.devices_box.append(&row);
         }
         let _ = extra_tree_roots;
     }

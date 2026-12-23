@@ -259,3 +259,124 @@ pub async fn unmount_path(path: PathBuf) -> Result<()> {
         }))
     }
 }
+
+/// Mounts a GVfs remote URI (`sftp://`, `smb://`, `nfs://`, `ftp://`, `mtp://`) via `gio mount`.
+pub async fn gio_mount_uri(uri: &str) -> Result<Option<PathBuf>> {
+    let out = tokio::process::Command::new("gio")
+        .args(["mount", uri])
+        .output()
+        .await
+        .map_err(|e| ThunderError::from_io("gio", e))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(ThunderError::Config(if err.is_empty() {
+            format!("Failed to mount {uri}")
+        } else {
+            err
+        }));
+    }
+    // Check mounted GVfs directory under $XDG_RUNTIME_DIR/gvfs
+    if let Ok(rt_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let gvfs = PathBuf::from(rt_dir).join("gvfs");
+        if let Ok(mut rd) = tokio::fs::read_dir(&gvfs).await {
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let p = entry.path();
+                if p.is_dir() {
+                    return Ok(Some(p));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Clone)]
+pub struct RemovableDevice {
+    pub dev_path: String,
+    pub label: String,
+    pub size: String,
+}
+
+/// Discovers unmounted removable USB/external partitions via `lsblk -J`.
+pub async fn list_unmounted_removable() -> Vec<RemovableDevice> {
+    let out = tokio::process::Command::new("lsblk")
+        .args(["-J", "-o", "NAME,LABEL,SIZE,MOUNTPOINT,TRAN,RM,TYPE"])
+        .output()
+        .await;
+    let Ok(out) = out else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    if let Some(devs) = json.get("blockdevices").and_then(|v| v.as_array()) {
+        for dev in devs {
+            collect_removable(dev, false, &mut found);
+        }
+    }
+    found
+}
+
+fn collect_removable(node: &serde_json::Value, parent_rm: bool, out: &mut Vec<RemovableDevice>) {
+    let rm = parent_rm
+        || node.get("rm").and_then(|v| v.as_bool()).unwrap_or(false)
+        || node.get("tran").and_then(|v| v.as_str()) == Some("usb");
+    let dtype = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let mp = node
+        .get("mountpoint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if rm && dtype == "part" && mp.is_empty() {
+        if let Some(name) = node.get("name").and_then(|v| v.as_str()) {
+            let label = node
+                .get("label")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name)
+                .to_string();
+            let size = node
+                .get("size")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            out.push(RemovableDevice {
+                dev_path: format!("/dev/{name}"),
+                label,
+                size,
+            });
+        }
+    }
+    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+        for ch in children {
+            collect_removable(ch, rm, out);
+        }
+    }
+}
+
+/// Mounts an unmounted removable block device via `udisksctl mount -b <dev_path>`.
+pub async fn udisks_mount_device(dev_path: &str) -> Result<Option<PathBuf>> {
+    let out = tokio::process::Command::new("udisksctl")
+        .args(["mount", "-b", dev_path])
+        .output()
+        .await
+        .map_err(|e| ThunderError::from_io("udisksctl", e))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(ThunderError::Config(if err.is_empty() {
+            format!("Failed to mount {dev_path}")
+        } else {
+            err
+        }));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // Format: "Mounted /dev/sdb1 at /run/media/user/LABEL."
+    let mp = stdout
+        .split_once(" at ")
+        .map(|(_, rest)| rest.trim().trim_end_matches('.'))
+        .map(PathBuf::from);
+    Ok(mp)
+}

@@ -218,6 +218,34 @@ pub async fn restore_from_trash(trash_root: &Path, trash_name: &str) -> Result<P
     Ok(original_path)
 }
 
+/// Empties all files and `.trashinfo` records inside `trash_root`.
+pub async fn empty_trash(trash_root: &Path) -> Result<usize> {
+    let mut removed = 0usize;
+    for sub in ["files", "info"] {
+        let dir = trash_root.join(sub);
+        let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let p = entry.path();
+            let res = if entry
+                .file_type()
+                .await
+                .map(|ft| ft.is_dir() && !ft.is_symlink())
+                .unwrap_or(false)
+            {
+                tokio::fs::remove_dir_all(&p).await
+            } else {
+                tokio::fs::remove_file(&p).await
+            };
+            if res.is_ok() && sub == "files" {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
 fn format_iso_local_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
