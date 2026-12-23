@@ -1,0 +1,842 @@
+// src/ui/dialogs.rs — Bulk Renamer, Conflict Resolution, Jobs Popover, Custom Actions & Properties
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{
+    Align, Box as GtkBox, Button, CheckButton, ColumnView, ColumnViewColumn, DropDown, Entry,
+    Grid, Label, ListItem, Orientation, Popover, ProgressBar, ScrolledWindow,
+    SignalListItemFactory, SingleSelection, StringList, Window,
+};
+
+use crate::config::actions::{import_thunar_uca_xml, save_actions, CustomAction};
+use crate::config::XdgPaths;
+use crate::fs::mime::sniff_file_mime;
+use crate::fs::ops::{ConflictAction, ConflictDecision, ConflictRequest, JobProgress, JobStatus};
+use crate::fs::renamer::{
+    execute_renames, preview_renames, read_media_metadata, CaseTransform, RenamePreview, RenameRule,
+};
+use crate::fs::{format_bytes, format_mode, format_timestamp, FileEntry};
+use crate::runtime::RuntimeHub;
+
+// ---------------------------------------------------------------------------
+// Bulk Renamer Window (live virtualized diff preview)
+// ---------------------------------------------------------------------------
+
+pub fn open_bulk_renamer(
+    parent: &impl IsA<Window>,
+    entries: Vec<FileEntry>,
+    runtime: RuntimeHub,
+    on_done: impl Fn() + 'static,
+) {
+    let win = Window::builder()
+        .title(format!("Bulk Renamer — {} items", entries.len()))
+        .transient_for(parent)
+        .modal(false)
+        .default_width(820)
+        .default_height(560)
+        .build();
+
+    let root = GtkBox::new(Orientation::Vertical, 8);
+    root.set_margin_start(12);
+    root.set_margin_end(12);
+    root.set_margin_top(12);
+    root.set_margin_bottom(12);
+
+    let grid = Grid::new();
+    grid.set_row_spacing(6);
+    grid.set_column_spacing(8);
+
+    let find_entry = Entry::new();
+    find_entry.set_hexpand(true);
+    find_entry.set_placeholder_text(Some("Regex or literal pattern (e.g. ^IMG_(\\d+))"));
+    let replace_entry = Entry::new();
+    replace_entry.set_hexpand(true);
+    replace_entry.set_placeholder_text(Some("Replacement (e.g. photo_$1)"));
+
+    let regex_chk = CheckButton::with_label("Regex");
+    regex_chk.set_active(true);
+    let ci_chk = CheckButton::with_label("Case-insensitive");
+
+    let template_entry = Entry::new();
+    template_entry.set_hexpand(true);
+    template_entry.set_placeholder_text(Some(
+        "Optional template: {name}_{num}.{ext} | {exif.date}_{img.width}x{img.height}.{ext}",
+    ));
+
+    let num_start = gtk4::SpinButton::with_range(0.0, 999_999.0, 1.0);
+    num_start.set_value(1.0);
+    let num_pad = gtk4::SpinButton::with_range(1.0, 8.0, 1.0);
+    num_pad.set_value(3.0);
+
+    let case_model = StringList::new(&["Keep", "lower", "UPPER", "Title", "snake_case", "kebab-case"]);
+    let case_dd = DropDown::new(Some(case_model), gtk4::Expression::NONE);
+
+    grid.attach(&label_left("Find:"), 0, 0, 1, 1);
+    grid.attach(&find_entry, 1, 0, 2, 1);
+    grid.attach(&regex_chk, 3, 0, 1, 1);
+    grid.attach(&ci_chk, 4, 0, 1, 1);
+
+    grid.attach(&label_left("Replace:"), 0, 1, 1, 1);
+    grid.attach(&replace_entry, 1, 1, 2, 1);
+    grid.attach(&label_left("Case:"), 3, 1, 1, 1);
+    grid.attach(&case_dd, 4, 1, 1, 1);
+
+    grid.attach(&label_left("Template:"), 0, 2, 1, 1);
+    grid.attach(&template_entry, 1, 2, 4, 1);
+
+    grid.attach(&label_left("Start #:"), 0, 3, 1, 1);
+    grid.attach(&num_start, 1, 3, 1, 1);
+    grid.attach(&label_left("Pad width:"), 2, 3, 1, 1);
+    grid.attach(&num_pad, 3, 3, 1, 1);
+
+    root.append(&grid);
+
+    let status_lbl = Label::new(Some("Edit rules above for live diff preview"));
+    status_lbl.set_xalign(0.0);
+    status_lbl.add_css_class("dim-label");
+    root.append(&status_lbl);
+
+    // Virtualized preview store
+    let store = gio::ListStore::new::<gtk4::StringObject>();
+    let sel = SingleSelection::new(Some(store.clone()));
+    let col_view = ColumnView::new(Some(sel));
+    col_view.set_vexpand(true);
+
+    for (title, idx) in [("Original Name", 0usize), ("New Name", 1), ("Status", 2)] {
+        let factory = SignalListItemFactory::new();
+        factory.connect_setup(|_, obj| {
+            let item = obj.downcast_ref::<ListItem>().unwrap();
+            let lbl = Label::new(None);
+            lbl.set_xalign(0.0);
+            lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            lbl.set_margin_start(6);
+            lbl.set_margin_end(6);
+            item.set_child(Some(&lbl));
+        });
+        factory.connect_bind(move |_, obj| {
+            let item = obj.downcast_ref::<ListItem>().unwrap();
+            let so = item.item().and_downcast::<gtk4::StringObject>().unwrap();
+            let lbl = item.child().and_downcast::<Label>().unwrap();
+            let text = so.string();
+            let part = text.split('\t').nth(idx).unwrap_or("");
+            lbl.set_text(part);
+        });
+        let col = ColumnViewColumn::new(Some(title), Some(factory));
+        col.set_expand(idx < 2);
+        col_view.append_column(&col);
+    }
+
+    let scroll = ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&col_view));
+    root.append(&scroll);
+
+    let btn_row = GtkBox::new(Orientation::Horizontal, 8);
+    btn_row.set_halign(Align::End);
+    let cancel_btn = Button::with_label("Cancel");
+    let apply_btn = Button::with_label("Apply Rename");
+    apply_btn.add_css_class("suggested-action");
+    apply_btn.set_sensitive(false);
+    btn_row.append(&cancel_btn);
+    btn_row.append(&apply_btn);
+    root.append(&btn_row);
+
+    win.set_child(Some(&root));
+
+    let latest_previews: Rc<RefCell<Vec<RenamePreview>>> = Rc::new(RefCell::new(Vec::new()));
+    let entries_rc = Rc::new(entries);
+
+    let refresh_preview = {
+        let find_e = find_entry.clone();
+        let rep_e = replace_entry.clone();
+        let reg_c = regex_chk.clone();
+        let ci_c = ci_chk.clone();
+        let tpl_e = template_entry.clone();
+        let ns = num_start.clone();
+        let np = num_pad.clone();
+        let cd = case_dd.clone();
+        let st = store.clone();
+        let sl = status_lbl.clone();
+        let ab = apply_btn.clone();
+        let lp = latest_previews.clone();
+        let ents = entries_rc.clone();
+        let rt = runtime.clone();
+
+        Rc::new(move || {
+            let case_transform = match cd.selected() {
+                1 => CaseTransform::Lower,
+                2 => CaseTransform::Upper,
+                3 => CaseTransform::Title,
+                4 => CaseTransform::Snake,
+                5 => CaseTransform::Kebab,
+                _ => CaseTransform::Keep,
+            };
+            let rule = RenameRule {
+                find_pattern: find_e.text().to_string(),
+                replace_with: rep_e.text().to_string(),
+                use_regex: reg_c.is_active(),
+                case_insensitive: ci_c.is_active(),
+                replace_all: true,
+                template: tpl_e.text().to_string(),
+                num_start: ns.value() as i64,
+                num_step: 1,
+                num_pad: np.value() as usize,
+                case_transform,
+            };
+
+            let ents_bg = (*ents).clone();
+            let (tx, rx) = async_channel::bounded(1);
+            rt.spawn_blocking(move || {
+                let _ = tx.send_blocking(preview_renames(&ents_bg, &rule));
+            });
+
+            let st_ui = st.clone();
+            let sl_ui = sl.clone();
+            let ab_ui = ab.clone();
+            let lp_ui = lp.clone();
+            glib::spawn_future_local(async move {
+                if let Ok(res) = rx.recv().await {
+                    st_ui.remove_all();
+                    match res {
+                        Ok(previews) => {
+                            let ready = previews
+                                .iter()
+                                .filter(|p| p.status == crate::fs::renamer::RenameStatus::Ready)
+                                .count();
+                            let bad = previews
+                                .iter()
+                                .filter(|p| {
+                                    matches!(
+                                        p.status,
+                                        crate::fs::renamer::RenameStatus::Collision
+                                            | crate::fs::renamer::RenameStatus::Invalid
+                                    )
+                                })
+                                .count();
+                            for p in &previews {
+                                let row = format!(
+                                    "{}\t{}\t{}",
+                                    p.original_name,
+                                    p.new_name,
+                                    p.status.label()
+                                );
+                                st_ui.append(&gtk4::StringObject::new(&row));
+                            }
+                            sl_ui.set_text(&format!("{ready} ready, {bad} conflicts/invalid"));
+                            ab_ui.set_sensitive(ready > 0 && bad == 0);
+                            *lp_ui.borrow_mut() = previews;
+                        }
+                        Err(e) => {
+                            sl_ui.set_text(&format!("Error: {e}"));
+                            ab_ui.set_sensitive(false);
+                        }
+                    }
+                }
+            });
+        })
+    };
+
+    {
+        let r = refresh_preview.clone();
+        find_entry.connect_changed(move |_| r());
+    }
+    {
+        let r = refresh_preview.clone();
+        replace_entry.connect_changed(move |_| r());
+    }
+    {
+        let r = refresh_preview.clone();
+        template_entry.connect_changed(move |_| r());
+    }
+    {
+        let r = refresh_preview.clone();
+        regex_chk.connect_toggled(move |_| r());
+    }
+    {
+        let r = refresh_preview.clone();
+        ci_chk.connect_toggled(move |_| r());
+    }
+    {
+        let r = refresh_preview.clone();
+        num_start.connect_value_changed(move |_| r());
+    }
+    {
+        let r = refresh_preview.clone();
+        num_pad.connect_value_changed(move |_| r());
+    }
+    {
+        let r = refresh_preview.clone();
+        case_dd.connect_selected_notify(move |_| r());
+    }
+
+    {
+        let w = win.clone();
+        cancel_btn.connect_clicked(move |_| w.close());
+    }
+
+    {
+        let lp = latest_previews.clone();
+        let w = win.clone();
+        let sl = status_lbl.clone();
+        let on_done = Rc::new(on_done);
+        apply_btn.connect_clicked(move |_| {
+            let batch = lp.borrow().clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime.spawn(async move {
+                let _ = tx.send(execute_renames(batch).await).await;
+            });
+            let w_ui = w.clone();
+            let sl_ui = sl.clone();
+            let cb = on_done.clone();
+            glib::spawn_future_local(async move {
+                if let Ok(res) = rx.recv().await {
+                    match res {
+                        Ok(_) => {
+                            cb();
+                            w_ui.close();
+                        }
+                        Err(e) => sl_ui.set_text(&format!("Rename failed: {e}")),
+                    }
+                }
+            });
+        });
+    }
+
+    refresh_preview();
+    win.present();
+}
+
+// ---------------------------------------------------------------------------
+// Conflict Resolution Modal
+// ---------------------------------------------------------------------------
+
+pub fn open_conflict_dialog(parent: &impl IsA<Window>, req: ConflictRequest) {
+    let win = Window::builder()
+        .title("File Conflict")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(480)
+        .build();
+
+    let box_v = GtkBox::new(Orientation::Vertical, 10);
+    box_v.set_margin_start(16);
+    box_v.set_margin_end(16);
+    box_v.set_margin_top(16);
+    box_v.set_margin_bottom(16);
+
+    let msg = Label::new(Some(&format!(
+        "A destination {} already exists:\n\nSource: {}\nTarget: {}",
+        if req.is_dir { "folder" } else { "file" },
+        req.src.display(),
+        req.dst.display()
+    )));
+    msg.set_xalign(0.0);
+    msg.set_wrap(true);
+    box_v.append(&msg);
+
+    let apply_all = CheckButton::with_label("Apply decision to all remaining conflicts");
+    box_v.append(&apply_all);
+
+    let responder = Rc::new(RefCell::new(Some(req.responder)));
+    let btns = GtkBox::new(Orientation::Horizontal, 8);
+    btns.set_halign(Align::End);
+
+    let actions = if req.is_dir {
+        vec![
+            ("Skip", ConflictAction::Skip),
+            ("Rename", ConflictAction::Rename),
+            ("Merge", ConflictAction::Merge),
+        ]
+    } else {
+        vec![
+            ("Skip", ConflictAction::Skip),
+            ("Rename", ConflictAction::Rename),
+            ("Overwrite", ConflictAction::Overwrite),
+        ]
+    };
+
+    for (label, act) in actions {
+        let b = Button::with_label(label);
+        if act == ConflictAction::Overwrite || act == ConflictAction::Merge {
+            b.add_css_class("suggested-action");
+        }
+        let resp_c = responder.clone();
+        let all_c = apply_all.clone();
+        let w = win.clone();
+        b.connect_clicked(move |_| {
+            if let Some(tx) = resp_c.borrow_mut().take() {
+                let _ = tx.send(ConflictDecision {
+                    action: act,
+                    apply_to_all: all_c.is_active(),
+                });
+            }
+            w.close();
+        });
+        btns.append(&b);
+    }
+
+    box_v.append(&btns);
+    win.set_child(Some(&box_v));
+    win.present();
+}
+
+// ---------------------------------------------------------------------------
+// Active Jobs Progress Popover
+// ---------------------------------------------------------------------------
+
+pub fn rebuild_jobs_popover(popover: &Popover, jobs: &[JobProgress], runtime: &RuntimeHub) {
+    let container = GtkBox::new(Orientation::Vertical, 8);
+    container.set_margin_start(10);
+    container.set_margin_end(10);
+    container.set_margin_top(10);
+    container.set_margin_bottom(10);
+    container.set_width_request(340);
+
+    if jobs.is_empty() {
+        let empty = Label::new(Some("No active background jobs"));
+        empty.add_css_class("dim-label");
+        container.append(&empty);
+        popover.set_child(Some(&container));
+        return;
+    }
+
+    for j in jobs.iter().rev().take(6) {
+        let row = GtkBox::new(Orientation::Vertical, 4);
+        let head = GtkBox::new(Orientation::Horizontal, 6);
+        let title = Label::new(Some(&format!("{} — {}", j.label, status_label(j.status))));
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        head.append(&title);
+
+        if matches!(j.status, JobStatus::Running | JobStatus::Paused) {
+            let pause_btn = Button::from_icon_name(if j.status == JobStatus::Paused {
+                "media-playback-start-symbolic"
+            } else {
+                "media-playback-pause-symbolic"
+            });
+            pause_btn.set_has_frame(false);
+            let rt = runtime.clone();
+            let jid = j.job_id;
+            pause_btn.connect_clicked(move |_| {
+                let _ = rt.ops.toggle_pause(jid);
+            });
+            let cancel_btn = Button::from_icon_name("process-stop-symbolic");
+            cancel_btn.set_has_frame(false);
+            let rt2 = runtime.clone();
+            cancel_btn.connect_clicked(move |_| {
+                rt2.ops.cancel_job(jid);
+            });
+            head.append(&pause_btn);
+            head.append(&cancel_btn);
+        }
+
+        let bar = ProgressBar::new();
+        let frac = if j.bytes_total > 0 {
+            (j.bytes_done as f64 / j.bytes_total as f64).clamp(0.0, 1.0)
+        } else if j.files_total > 0 {
+            (j.files_done as f64 / j.files_total as f64).clamp(0.0, 1.0)
+        } else if j.status == JobStatus::Completed {
+            1.0
+        } else {
+            0.0
+        };
+        bar.set_fraction(frac);
+
+        let speed_txt = if j.bytes_per_sec > 1.0 {
+            format!(" • {}/s", format_bytes(j.bytes_per_sec as u64))
+        } else {
+            String::new()
+        };
+        let eta_txt = j
+            .eta_seconds
+            .map(|s| format!(" • ETA {:.0}s", s))
+            .unwrap_or_default();
+        let detail = Label::new(Some(&format!(
+            "{}/{} items{}{}",
+            j.files_done, j.files_total, speed_txt, eta_txt
+        )));
+        detail.set_xalign(0.0);
+        detail.add_css_class("dim-label");
+
+        row.append(&head);
+        row.append(&bar);
+        row.append(&detail);
+        container.append(&row);
+    }
+
+    popover.set_child(Some(&container));
+}
+
+fn status_label(s: JobStatus) -> &'static str {
+    match s {
+        JobStatus::Pending => "Queued",
+        JobStatus::Running => "Running",
+        JobStatus::Paused => "Paused",
+        JobStatus::WaitingConflict => "Conflict",
+        JobStatus::Completed => "Done",
+        JobStatus::Cancelled => "Cancelled",
+        JobStatus::Failed => "Failed",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Properties Dialog (async MIME sniff + EXIF metadata)
+// ---------------------------------------------------------------------------
+
+pub fn open_properties_dialog(parent: &impl IsA<Window>, entry: FileEntry, runtime: RuntimeHub) {
+    let win = Window::builder()
+        .title(format!("Properties — {}", entry.name))
+        .transient_for(parent)
+        .default_width(430)
+        .build();
+
+    let grid = Grid::new();
+    grid.set_row_spacing(6);
+    grid.set_column_spacing(12);
+    grid.set_margin_start(16);
+    grid.set_margin_end(16);
+    grid.set_margin_top(16);
+    grid.set_margin_bottom(16);
+
+    let mime_lbl = label_left(&entry.mime);
+    let media_lbl = label_left("—");
+
+    let rows: Vec<(&str, String)> = vec![
+        ("Name:", entry.name.clone()),
+        ("Path:", entry.path.display().to_string()),
+        ("Kind:", entry.kind.label().to_string()),
+        ("Size:", format_bytes(entry.size_bytes)),
+        ("Modified:", format_timestamp(entry.modified_ts)),
+        ("Permissions:", format!("{} ({:04o})", format_mode(entry.mode), entry.mode & 0o7777)),
+    ];
+
+    for (i, (k, v)) in rows.iter().enumerate() {
+        grid.attach(&label_bold(k), 0, i as i32, 1, 1);
+        let vl = label_left(v);
+        vl.set_selectable(true);
+        vl.set_wrap(true);
+        grid.attach(&vl, 1, i as i32, 1, 1);
+    }
+    let next_row = rows.len() as i32;
+    grid.attach(&label_bold("MIME Type:"), 0, next_row, 1, 1);
+    grid.attach(&mime_lbl, 1, next_row, 1, 1);
+    grid.attach(&label_bold("Media / EXIF:"), 0, next_row + 1, 1, 1);
+    grid.attach(&media_lbl, 1, next_row + 1, 1, 1);
+
+    if let Some(target) = &entry.symlink_target {
+        grid.attach(&label_bold("Link Target:"), 0, next_row + 2, 1, 1);
+        let tl = label_left(target);
+        tl.set_selectable(true);
+        grid.attach(&tl, 1, next_row + 2, 1, 1);
+    }
+
+    win.set_child(Some(&grid));
+
+    let (tx, rx) = async_channel::bounded(1);
+    let p = entry.path.clone();
+    let n = entry.name.clone();
+    let k = entry.kind;
+    runtime.spawn(async move {
+        let sniffed = sniff_file_mime(&p, &n, k).await;
+        let media = tokio::task::spawn_blocking(move || read_media_metadata(&p))
+            .await
+            .unwrap_or_default();
+        let _ = tx.send((sniffed, media)).await;
+    });
+
+    glib::spawn_future_local(async move {
+        if let Ok((sniffed, media)) = rx.recv().await {
+            mime_lbl.set_text(&sniffed);
+            let mut parts = Vec::new();
+            if let (Some(w), Some(h)) = (media.width, media.height) {
+                parts.push(format!("{w}×{h}"));
+            }
+            if let Some(d) = media.exif_date {
+                parts.push(d);
+            }
+            if let Some(m) = media.exif_model {
+                parts.push(m);
+            }
+            if !parts.is_empty() {
+                media_lbl.set_text(&parts.join(" • "));
+            }
+        }
+    });
+
+    win.present();
+}
+
+// ---------------------------------------------------------------------------
+// Custom Actions Manager & Thunar uca.xml Importer
+// ---------------------------------------------------------------------------
+
+pub fn open_custom_actions_dialog(
+    parent: &impl IsA<Window>,
+    actions: Rc<RefCell<Vec<CustomAction>>>,
+    xdg: XdgPaths,
+    runtime: RuntimeHub,
+) {
+    let win = Window::builder()
+        .title("Custom Actions")
+        .transient_for(parent)
+        .default_width(580)
+        .default_height(440)
+        .build();
+
+    let root = GtkBox::new(Orientation::Vertical, 8);
+    root.set_margin_start(12);
+    root.set_margin_end(12);
+    root.set_margin_top(12);
+    root.set_margin_bottom(12);
+
+    let info = Label::new(Some(
+        "Configured in $XDG_CONFIG_HOME/thunder-fm/actions.toml  •  Variables: %f %F %n %N %d %D",
+    ));
+    info.set_xalign(0.0);
+    info.add_css_class("dim-label");
+    root.append(&info);
+
+    let list_box = GtkBox::new(Orientation::Vertical, 4);
+    let scroll = ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&list_box));
+    root.append(&scroll);
+
+    let rebuild_list = {
+        let lb = list_box.clone();
+        let acts = actions.clone();
+        Rc::new(move || {
+            while let Some(c) = lb.first_child() {
+                lb.remove(&c);
+            }
+            for a in acts.borrow().iter() {
+                let row = GtkBox::new(Orientation::Vertical, 2);
+                row.set_margin_top(4);
+                row.set_margin_bottom(4);
+                let title = label_bold(&format!("{} ({})", a.name, a.id));
+                let cmd = label_left(&format!("  {}", a.command));
+                cmd.add_css_class("dim-label");
+                cmd.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                row.append(&title);
+                row.append(&cmd);
+                lb.append(&row);
+            }
+        })
+    };
+    rebuild_list();
+
+    let status = Label::new(None);
+    status.set_xalign(0.0);
+    root.append(&status);
+
+    let bar = GtkBox::new(Orientation::Horizontal, 8);
+    let import_btn = Button::with_label("Import Thunar uca.xml");
+    let close_btn = Button::with_label("Close");
+    bar.set_halign(Align::End);
+    bar.append(&import_btn);
+    bar.append(&close_btn);
+    root.append(&bar);
+
+    {
+        let acts = actions.clone();
+        let xdg_c = xdg.clone();
+        let st = status.clone();
+        let rl = rebuild_list.clone();
+        import_btn.connect_clicked(move |_| {
+            let Some(uca) = XdgPaths::thunar_uca_xml() else {
+                st.set_text("No XDG config dir found");
+                return;
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            runtime.spawn_blocking(move || {
+                let res = std::fs::read_to_string(&uca)
+                    .map_err(|e| format!("{}: {e}", uca.display()))
+                    .and_then(|xml| import_thunar_uca_xml(&xml).map_err(|e| e.to_string()));
+                let _ = tx.send_blocking(res);
+            });
+            let acts_ui = acts.clone();
+            let xdg_ui = xdg_c.clone();
+            let st_ui = st.clone();
+            let rl_ui = rl.clone();
+            glib::spawn_future_local(async move {
+                if let Ok(res) = rx.recv().await {
+                    match res {
+                        Ok(imported) => {
+                            let count = imported.len();
+                            let mut guard = acts_ui.borrow_mut();
+                            for item in imported {
+                                if !guard.iter().any(|existing| existing.id == item.id) {
+                                    guard.push(item);
+                                }
+                            }
+                            let _ = save_actions(&xdg_ui, &guard);
+                            drop(guard);
+                            rl_ui();
+                            st_ui.set_text(&format!("Imported {count} action(s) from uca.xml"));
+                        }
+                        Err(e) => st_ui.set_text(&format!("Import failed: {e}")),
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let w = win.clone();
+        close_btn.connect_clicked(move |_| w.close());
+    }
+
+    win.set_child(Some(&root));
+    win.present();
+}
+
+fn label_left(text: &str) -> Label {
+    let l = Label::new(Some(text));
+    l.set_xalign(0.0);
+    l
+}
+
+fn label_bold(text: &str) -> Label {
+    let l = Label::new(Some(text));
+    l.set_xalign(0.0);
+    l.add_css_class("heading");
+    l
+}
+
+#[allow(dead_code)]
+fn _unused_path_ref(_p: &Path) {}
+
+// ---------------------------------------------------------------------------
+// Compact Modal Text Prompt (New Folder, New File, Quick Rename)
+// ---------------------------------------------------------------------------
+
+pub fn open_text_prompt(
+    parent: &impl IsA<Window>,
+    title: &str,
+    placeholder: &str,
+    initial: &str,
+    ok_label: &str,
+    on_submit: impl Fn(String) + 'static,
+) {
+    let win = Window::builder()
+        .title(title)
+        .transient_for(parent)
+        .modal(true)
+        .default_width(380)
+        .resizable(false)
+        .build();
+
+    let root = GtkBox::new(Orientation::Vertical, 10);
+    root.set_margin_start(16);
+    root.set_margin_end(16);
+    root.set_margin_top(16);
+    root.set_margin_bottom(16);
+
+    let entry = Entry::new();
+    entry.set_placeholder_text(Some(placeholder));
+    entry.set_text(initial);
+    root.append(&entry);
+
+    let btns = GtkBox::new(Orientation::Horizontal, 8);
+    btns.set_halign(Align::End);
+    let cancel_btn = Button::with_label("Cancel");
+    let ok_btn = Button::with_label(ok_label);
+    ok_btn.add_css_class("suggested-action");
+    btns.append(&cancel_btn);
+    btns.append(&ok_btn);
+    root.append(&btns);
+
+    let cb = Rc::new(on_submit);
+    let submit = {
+        let e = entry.clone();
+        let w = win.clone();
+        let cb_c = cb.clone();
+        move || {
+            let val = e.text().trim().to_string();
+            if !val.is_empty() && !val.contains('/') {
+                cb_c(val);
+                w.close();
+            }
+        }
+    };
+
+    {
+        let s = submit.clone();
+        entry.connect_activate(move |_| s());
+    }
+    {
+        let s = submit;
+        ok_btn.connect_clicked(move |_| s());
+    }
+    {
+        let w = win.clone();
+        cancel_btn.connect_clicked(move |_| w.close());
+    }
+
+    win.set_child(Some(&root));
+    win.present();
+    entry.grab_focus();
+    entry.select_region(0, -1);
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard Shortcuts Reference Dialog (F1)
+// ---------------------------------------------------------------------------
+
+pub fn open_shortcuts_dialog(parent: &impl IsA<Window>) {
+    let win = Window::builder()
+        .title("Keyboard Shortcuts")
+        .transient_for(parent)
+        .default_width(480)
+        .default_height(460)
+        .build();
+
+    let scroll = ScrolledWindow::new();
+    let grid = Grid::new();
+    grid.set_row_spacing(6);
+    grid.set_column_spacing(18);
+    grid.set_margin_start(16);
+    grid.set_margin_end(16);
+    grid.set_margin_top(16);
+    grid.set_margin_bottom(16);
+
+    let shortcuts = [
+        ("F1", "Show Keyboard Shortcuts"),
+        ("F2", "Quick Rename (1 item) / Bulk Rename (multi)"),
+        ("F3 / :split", "Toggle Dual-Pane Split View"),
+        ("F4 / :term", "Toggle Integrated Terminal Drawer"),
+        ("F5", "Refresh Current Folder"),
+        ("F9", "Toggle Sidebar"),
+        ("Space", "Toggle Quick-Look Preview Inspector"),
+        ("Ctrl+L / :", "Edit Path or Run Command"),
+        ("Ctrl+F / /", "Fuzzy Filter / Recursive Search"),
+        ("Ctrl+Shift+N", "Create New Folder"),
+        ("Ctrl+T / Ctrl+W", "New Tab / Close Tab"),
+        ("Ctrl+H", "Show / Hide Hidden Files"),
+        ("Ctrl+D", "Bookmark Current Folder"),
+        ("Ctrl+R", "Open Bulk Renamer"),
+        ("Ctrl+C / X / V", "Copy / Cut / Paste"),
+        ("Delete", "Move Selection to Trash"),
+        ("Tab", "Switch Active Pane (in Dual-Pane)"),
+        ("Alt+Left / Right / Up", "Back / Forward / Parent Folder"),
+        ("j / k / h / l", "Vim Navigation (enable with :vim or menu)"),
+        ("g / G", "Jump to First / Last Item (Vim mode)"),
+    ];
+
+    for (i, (key, desc)) in shortcuts.iter().enumerate() {
+        let kl = Label::new(Some(key));
+        kl.set_xalign(0.0);
+        kl.add_css_class("thunder-badge");
+        let dl = label_left(desc);
+        grid.attach(&kl, 0, i as i32, 1, 1);
+        grid.attach(&dl, 1, i as i32, 1, 1);
+    }
+
+    scroll.set_child(Some(&grid));
+    win.set_child(Some(&scroll));
+    win.present();
+}

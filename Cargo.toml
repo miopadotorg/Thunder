@@ -1,0 +1,51 @@
+[package]
+name = "thunder-fm"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-fast, native Linux GTK4 dual-pane file manager inspired by Thunar"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+gtk4 = { version = "0.11", features = ["v4_12"] }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "fs",
+    "io-util",
+    "sync",
+    "time",
+    "process",
+    "net",
+    "macros",
+] }
+async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+regex = "1"
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "gif",
+    "bmp",
+    "ico",
+] }
+flate2 = "1"
+crc32fast = "1"
+quick-xml = "0.42"
+percent-encoding = "2"
+shlex = "1"
+thiserror = "2"
+dirs = "6"
+libc = "0.2"
+parking_lot = "0.12"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

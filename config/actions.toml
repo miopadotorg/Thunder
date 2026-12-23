@@ -1,0 +1,81 @@
+# Thunder File Manager — Custom Actions Configuration
+# Supports shell variable expansion with POSIX quoting:
+#   %f  First selected file/folder full path
+#   %F  All selected files/folders full paths
+#   %n  First selected basename
+#   %N  All selected basenames
+#   %d  Current directory full path
+#   %D  Parent directory of first selected item
+
+[[actions]]
+id = "open-terminal"
+name = "Open External Terminal Here"
+description = "Launch a terminal emulator in the current directory"
+command = "x-terminal-emulator --working-directory=%d 2>/dev/null || foot --working-directory=%d 2>/dev/null || kitty --directory=%d 2>/dev/null || alacritty --working-directory=%d"
+icon = "utilities-terminal"
+patterns = ["*"]
+mime_prefixes = []
+for_directories = true
+for_files = true
+multiple_selection = true
+shortcut = "Ctrl+Shift+T"
+
+[[actions]]
+id = "compress-tar-gz"
+name = "Compress to .tar.gz"
+description = "Create a gzipped tarball containing the selected items"
+command = "tar -czf %n.tar.gz -C %d %N"
+icon = "package-x-generic"
+patterns = ["*"]
+mime_prefixes = []
+for_directories = true
+for_files = true
+multiple_selection = true
+
+[[actions]]
+id = "extract-here"
+name = "Extract Archive Here"
+description = "Extract selected archive into the current directory"
+command = "tar -xf %f -C %d || unzip -o %f -d %d"
+icon = "extract-archive"
+patterns = ["*.tar", "*.tar.gz", "*.tgz", "*.tar.bz2", "*.tar.xz", "*.zip"]
+mime_prefixes = ["application/zip", "application/gzip", "application/x-tar"]
+for_directories = false
+for_files = true
+multiple_selection = false
+
+[[actions]]
+id = "compute-sha256"
+name = "Copy SHA-256 Checksum"
+description = "Compute SHA-256 digest and copy to clipboard if wl-copy/xclip is available"
+command = "sha256sum %F | tee >(wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null || true)"
+icon = "security-high"
+patterns = ["*"]
+mime_prefixes = []
+for_directories = false
+for_files = true
+multiple_selection = true
+
+[[actions]]
+id = "open-in-editor"
+name = "Open in Editor"
+description = "Open selected text or source file in $VISUAL / $EDITOR / xdg-open"
+command = "${VISUAL:-${EDITOR:-xdg-open}} %f"
+icon = "accessories-text-editor"
+patterns = ["*"]
+mime_prefixes = ["text/", "application/json", "application/xml", "application/toml"]
+for_directories = false
+for_files = true
+multiple_selection = false
+
+[[actions]]
+id = "copy-path"
+name = "Copy Full Path"
+description = "Copy selected file paths to clipboard"
+command = "printf '%s\\n' %F | (wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null || cat)"
+icon = "edit-copy"
+patterns = ["*"]
+mime_prefixes = []
+for_directories = true
+for_files = true
+multiple_selection = true

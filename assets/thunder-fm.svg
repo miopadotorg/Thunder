@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="folderBack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#bae6fd"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="folderFront" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#e0f2fe" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+  <!-- Squircle background -->
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
+  <!-- Subtle glass highlight -->
+  <rect x="8" y="8" width="112" height="56" rx="28" fill="#ffffff" opacity="0.14"/>
+  <!-- Folder back tab -->
+  <path d="M24 38c0-5.5 4.5-10 10-10h19l8 9h33c5.5 0 10 4.5 10 10v14H24V38z" fill="url(#folderBack)"/>
+  <!-- Folder front body -->
+  <rect x="24" y="45" width="80" height="55" rx="11" fill="url(#folderFront)"/>
+  <!-- Crisp lightning bolt emblem -->
+  <path d="M69 52L49 76h13l-3 17 20-24H66l3-17z" fill="url(#bolt)" stroke="#d97706" stroke-width="1.5" stroke-linejoin="round"/>
+</svg>

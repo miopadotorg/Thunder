@@ -1,0 +1,43 @@
+# Thunder File Manager — Default Configuration
+# Installed to $XDG_CONFIG_HOME/thunder-fm/thunder.toml on first run.
+
+view_mode = "list"            # "list" | "grid"
+show_hidden = false
+vim_mode = false
+dual_pane_default = false
+sidebar_visible = true
+sidebar_mode = "places"       # "places" | "tree"
+icon_size_list = 24
+icon_size_grid = 96
+sort_column = "name"          # "name" | "size" | "modified" | "kind"
+sort_order = "asc"            # "asc" | "desc"
+folders_first = true
+
+# Thumbnailer sandboxing & throttling
+thumbnails_enabled = true
+thumbnail_max_file_bytes = 33554432  # 32 MiB
+thumbnail_max_dimension = 8192
+thumbnail_max_workers = 2
+
+# Network / remote mount safety
+remote_timeout_ms = 2500
+
+# Embedded terminal drawer (F4)
+terminal_shell = "/bin/bash"
+terminal_font_size = 11
+
+# Appearance & Frosted Glass
+window_opacity = 0.86         # 0.45 (very translucent) .. 1.00 (solid)
+glass_theme = "tahoe"         # "tahoe" | "obsidian" | "midnight" | "aurora" | "rose" | "native"
+accent_color = "default"      # "default" | "blue" | "cyan" | "purple" | "pink" | "orange" | "green" | "gold"
+corner_radius = 8             # 0 .. 14 px
+font_size = 13                # 11 .. 16 px
+alternating_rows = true
+default_folder_color = "system" # "system" | "blue" | "purple" | "pink" | "red" | "orange" | "yellow" | "green" | "teal"
+compact_rows = false
+preview_visible = false
+sidebar_width = 240
+
+# Window geometry
+window_width = 1280
+window_height = 780
