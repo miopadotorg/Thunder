@@ -13,6 +13,9 @@ use crate::fs::{SortColumn, SortOrder};
 pub const DEFAULT_CONFIG_TOML: &str = include_str!("../../config/thunder.toml");
 pub const DEFAULT_ACTIONS_TOML: &str = include_str!("../../config/actions.toml");
 
+/// How the trash is written in the path bar, in saved sessions and on the command line.
+pub const TRASH_URI: &str = "trash:///";
+
 #[derive(Debug, Clone)]
 pub struct XdgPaths {
     pub config_dir: PathBuf,
@@ -56,6 +59,23 @@ impl XdgPaths {
     }
 }
 
+/// One key combination or several, as in `rename = "F2"` or `reload = ["F5", "Ctrl+R"]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum KeyBinding {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl KeyBinding {
+    pub fn keys(&self) -> &[String] {
+        match self {
+            KeyBinding::One(k) => std::slice::from_ref(k),
+            KeyBinding::Many(k) => k,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -70,6 +90,10 @@ pub struct AppConfig {
     pub sort_column: String,
     pub sort_order: String,
     pub folders_first: bool,
+    /// Open items with one click instead of two.
+    pub single_click: bool,
+    /// Show how many items each folder holds in the Size column.
+    pub folder_item_counts: bool,
 
     pub thumbnails_enabled: bool,
     pub thumbnail_max_file_bytes: u64,
@@ -94,6 +118,9 @@ pub struct AppConfig {
 
     pub window_width: i32,
     pub window_height: i32,
+
+    /// Changed key combinations by command name. An empty text removes a command's keys.
+    pub shortcuts: std::collections::BTreeMap<String, KeyBinding>,
 }
 
 impl Default for AppConfig {
@@ -110,6 +137,8 @@ impl Default for AppConfig {
             sort_column: "name".into(),
             sort_order: "asc".into(),
             folders_first: true,
+            single_click: false,
+            folder_item_counts: true,
             thumbnails_enabled: true,
             thumbnail_max_file_bytes: 128 << 20,
             thumbnail_max_dimension: 20_000,
@@ -129,6 +158,7 @@ impl Default for AppConfig {
             sidebar_width: 240,
             window_width: 1280,
             window_height: 780,
+            shortcuts: Default::default(),
         }
     }
 }
@@ -246,6 +276,12 @@ pub struct SessionState {
     pub sidebar_width: i32,
     pub window_width: i32,
     pub window_height: i32,
+    pub maximized: bool,
+    /// Zoom levels in pixels; 0 stands for the size in thunder.toml.
+    pub icon_size_list: i32,
+    pub icon_size_grid: i32,
+    /// Columns of the list view the user turned off.
+    pub hidden_columns: Vec<String>,
 }
 
 impl Default for SessionState {
@@ -276,6 +312,10 @@ impl Default for SessionState {
             sidebar_width: 240,
             window_width: 1280,
             window_height: 780,
+            maximized: false,
+            icon_size_list: 0,
+            icon_size_grid: 0,
+            hidden_columns: vec!["permissions".into()],
         }
     }
 }
@@ -291,6 +331,12 @@ impl SessionState {
             s
         });
         session.sanitize();
+        if session.icon_size_list == 0 {
+            session.icon_size_list = cfg.icon_size_list;
+        }
+        if session.icon_size_grid == 0 {
+            session.icon_size_grid = cfg.icon_size_grid;
+        }
         session
     }
 
@@ -302,11 +348,14 @@ impl SessionState {
         self.sidebar_width = self.sidebar_width.clamp(160, 480);
         self.window_width = self.window_width.clamp(480, 16_384);
         self.window_height = self.window_height.clamp(320, 16_384);
+        for size in [&mut self.icon_size_list, &mut self.icon_size_grid] {
+            *size = if *size > 0 { (*size).clamp(16, 256) } else { 0 };
+        }
         for (tabs, active) in [
             (&mut self.left_tabs, &mut self.left_active_tab),
             (&mut self.right_tabs, &mut self.right_active_tab),
         ] {
-            tabs.retain(|t| t.is_absolute());
+            tabs.retain(|t| t.is_absolute() || t.as_os_str() == TRASH_URI);
             if tabs.is_empty() {
                 tabs.push(dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
             }

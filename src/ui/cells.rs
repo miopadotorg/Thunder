@@ -1,0 +1,331 @@
+// src/ui/cells.rs — The widget that shows one file in any of the views
+use std::cell::{Cell, OnceCell, RefCell};
+
+use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
+use gtk4::{gdk, glib, pango, Align, Image, Label, ListItem, Orientation, Overlay};
+
+use crate::fs::{format_bytes, format_mode, format_timestamp, FileEntry, FileKind, UNKNOWN_TIME};
+use crate::ui::context::AppContext;
+use crate::ui::file_object::{ChildCount, ThunderFileObject};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellKind {
+    /// Icon and name in the list view.
+    Name,
+    /// Large icon above the name.
+    Grid,
+    /// Small icon beside the name, in columns.
+    Compact,
+    Text(Column),
+}
+
+/// Columns of the list view besides the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Column {
+    Size,
+    Type,
+    Modified,
+    Permissions,
+    Location,
+    Deleted,
+}
+
+impl Column {
+    pub const ALL: [Column; 6] =
+        [Column::Location, Column::Size, Column::Type, Column::Modified, Column::Deleted, Column::Permissions];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Column::Size => "size",
+            Column::Type => "type",
+            Column::Modified => "modified",
+            Column::Permissions => "permissions",
+            Column::Location => "location",
+            Column::Deleted => "deleted",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Column::Size => "Size",
+            Column::Type => "Type",
+            Column::Modified => "Modified",
+            Column::Permissions => "Permissions",
+            Column::Location => "Location",
+            Column::Deleted => "Deleted",
+        }
+    }
+
+    pub fn width(self) -> i32 {
+        match self {
+            Column::Size => 96,
+            Column::Type => 150,
+            Column::Modified | Column::Deleted => 150,
+            Column::Permissions => 110,
+            Column::Location => 260,
+        }
+    }
+}
+
+mod imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct FileCell {
+        pub ctx: OnceCell<AppContext>,
+        pub kind: Cell<Option<CellKind>>,
+        pub icon: OnceCell<Image>,
+        pub emblem: OnceCell<Image>,
+        pub label: OnceCell<Label>,
+        pub icon_px: Cell<i32>,
+        pub show_hidden: Cell<bool>,
+        pub item: RefCell<Option<ThunderFileObject>>,
+        pub handler: RefCell<Option<glib::SignalHandlerId>>,
+        pub list_item: glib::WeakRef<ListItem>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for FileCell {
+        const NAME: &'static str = "ThunderFileCell";
+        type Type = super::FileCell;
+        type ParentType = gtk4::Box;
+    }
+
+    impl ObjectImpl for FileCell {}
+    impl WidgetImpl for FileCell {}
+    impl BoxImpl for FileCell {}
+}
+
+glib::wrapper! {
+    pub struct FileCell(ObjectSubclass<imp::FileCell>)
+        @extends gtk4::Box, gtk4::Widget,
+        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget, gtk4::Orientable;
+}
+
+impl FileCell {
+    pub fn new(ctx: &AppContext, kind: CellKind, icon_px: i32, show_hidden: bool) -> Self {
+        let cell: Self = glib::Object::new();
+        let imp = cell.imp();
+        let _ = imp.ctx.set(ctx.clone());
+        imp.kind.set(Some(kind));
+        imp.icon_px.set(icon_px);
+        imp.show_hidden.set(show_hidden);
+
+        let label = Label::new(None);
+        if let CellKind::Text(column) = kind {
+            label.set_xalign(if column == Column::Size { 1.0 } else { 0.0 });
+            label.set_hexpand(true);
+            label.set_ellipsize(if column == Column::Location { pango::EllipsizeMode::Start } else { pango::EllipsizeMode::End });
+            label.add_css_class("thunder-detail");
+        } else {
+            let icon = Image::builder().pixel_size(icon_px).build();
+            let emblem = Image::from_icon_name("emblem-symbolic-link");
+            emblem.set_pixel_size((icon_px / 3).clamp(10, 32));
+            emblem.set_halign(Align::End);
+            emblem.set_valign(Align::End);
+            let overlay = Overlay::builder().child(&icon).halign(Align::Center).valign(Align::Center).build();
+            overlay.add_overlay(&emblem);
+            cell.append(&overlay);
+            let _ = imp.icon.set(icon);
+            let _ = imp.emblem.set(emblem);
+
+            match kind {
+                CellKind::Grid => {
+                    cell.set_orientation(Orientation::Vertical);
+                    cell.set_spacing(6);
+                    cell.set_halign(Align::Center);
+                    cell.set_valign(Align::Start);
+                    cell.add_css_class("thunder-grid-card");
+                    label.set_wrap(true);
+                    label.set_wrap_mode(pango::WrapMode::WordChar);
+                    label.set_lines(3);
+                    label.set_justify(gtk4::Justification::Center);
+                    let chars = (icon_px / 7).clamp(11, 30);
+                    label.set_width_chars(chars);
+                    label.set_max_width_chars(chars);
+                }
+                _ => {
+                    cell.set_spacing(8);
+                    label.set_xalign(0.0);
+                    label.set_hexpand(true);
+                    if kind == CellKind::Compact {
+                        cell.add_css_class("thunder-compact-card");
+                        label.set_width_chars(26);
+                        label.set_max_width_chars(26);
+                    }
+                }
+            }
+            label.set_ellipsize(if kind == CellKind::Grid { pango::EllipsizeMode::End } else { pango::EllipsizeMode::Middle });
+        }
+        cell.append(&label);
+        let _ = imp.label.set(label);
+        cell
+    }
+
+    pub fn item(&self) -> Option<ThunderFileObject> {
+        self.imp().item.borrow().clone()
+    }
+
+    /// Place of the shown item in the model.
+    pub fn position(&self) -> Option<u32> {
+        self.imp().list_item.upgrade().map(|l| l.position()).filter(|p| *p != gtk4::INVALID_LIST_POSITION)
+    }
+
+    /// Whether it shows the icon and the name, and not only a detail.
+    pub fn has_icon(&self) -> bool {
+        self.imp().icon.get().is_some()
+    }
+
+    pub fn is_selected(&self) -> bool {
+        self.imp().list_item.upgrade().is_some_and(|l| l.is_selected())
+    }
+
+    pub fn bind(&self, list_item: &ListItem) {
+        self.unbind();
+        let imp = self.imp();
+        let Some(obj) = list_item.item().and_downcast::<ThunderFileObject>() else { return };
+        imp.list_item.set(Some(list_item));
+        let weak = self.downgrade();
+        let id = obj.connect_revision_notify(move |_| {
+            if let Some(cell) = weak.upgrade() {
+                cell.refresh();
+            }
+        });
+        imp.handler.replace(Some(id));
+        imp.item.replace(Some(obj.clone()));
+        if imp.kind.get().is_some_and(|k| !matches!(k, CellKind::Text(_))) {
+            list_item.set_accessible_label(&obj.entry().name);
+        }
+        self.refresh();
+    }
+
+    pub fn unbind(&self) {
+        let imp = self.imp();
+        let old = imp.item.take();
+        if let (Some(obj), Some(id)) = (old, imp.handler.take()) {
+            obj.disconnect(id);
+        }
+        imp.list_item.set(None);
+    }
+
+    /// Shows the item's current state.
+    pub fn refresh(&self) {
+        let imp = self.imp();
+        let (Some(obj), Some(ctx), Some(label), Some(kind)) = (self.item(), imp.ctx.get(), imp.label.get(), imp.kind.get()) else {
+            return;
+        };
+        let entry = obj.entry();
+        if let CellKind::Text(column) = kind {
+            if column == Column::Size && entry.is_dir {
+                ctx.want_child_count(self, &obj, imp.show_hidden.get());
+            }
+            let text = column_text(column, &obj, &entry);
+            label.set_tooltip_text(if column == Column::Location { Some(&text) } else { None });
+            label.set_text(&text);
+            return;
+        }
+
+        // A line break in a file name must not change the height of the row.
+        label.set_text(&entry.name.replace(['\n', '\r'], "␤"));
+        self.set_tooltip_text((kind != CellKind::Name || entry.name.chars().count() > 40).then_some(entry.name.as_str()));
+        for (class, on) in [("thunder-cut", ctx.clipboard.is_cut(&entry.path)), ("thunder-hidden", entry.is_hidden)] {
+            if on {
+                self.add_css_class(class);
+            } else {
+                self.remove_css_class(class);
+            }
+        }
+        let (Some(icon), Some(emblem)) = (imp.icon.get(), imp.emblem.get()) else { return };
+        emblem.set_visible(matches!(entry.kind, FileKind::Symlink | FileKind::BrokenSymlink));
+        let px = (imp.icon_px.get() * self.scale_factor()).max(16) as u32;
+        let folder = if entry.is_dir { ctx.folder_texture(&entry.path, px) } else { None };
+        if let Some(tex) = folder {
+            icon.set_paintable(Some(&tex));
+        } else if let Some(tex) = obj.thumbnail().filter(|_| !entry.is_dir) {
+            icon.set_paintable(Some(&tex));
+        } else {
+            icon.set_from_gicon(&ctx.icon_for(&entry));
+        }
+        ctx.want_thumbnail(self, &obj, px);
+    }
+}
+
+/// Text for a column of the list view.
+pub fn column_text(column: Column, obj: &ThunderFileObject, entry: &FileEntry) -> String {
+    match column {
+        Column::Size if entry.is_dir => match obj.child_count() {
+            ChildCount::Known(1) => "1 item".into(),
+            ChildCount::Known(n) => format!("{n} items"),
+            _ => String::new(),
+        },
+        Column::Size => format_bytes(entry.size_bytes),
+        Column::Type => entry.display_type().to_string(),
+        Column::Modified if entry.modified_ts == UNKNOWN_TIME => String::new(),
+        Column::Modified => format_timestamp(entry.modified_ts),
+        Column::Permissions => format_mode(entry.mode),
+        Column::Location => obj.origin().location,
+        Column::Deleted => obj.origin().deleted,
+    }
+}
+
+/// The cell at a point of a list or grid view; empty space gives none.
+pub fn cell_at(view: &gtk4::Widget, x: f64, y: f64) -> Option<FileCell> {
+    let mut w = view.pick(x, y, gtk4::PickFlags::DEFAULT)?;
+    while !matches!(w.css_name().as_str(), "row" | "cell" | "child") {
+        if &w == view {
+            return None;
+        }
+        w = w.parent()?;
+    }
+    first_cell(&w)
+}
+
+/// The first file cell in a widget tree.
+pub fn first_cell(w: &gtk4::Widget) -> Option<FileCell> {
+    if let Some(c) = w.downcast_ref::<FileCell>() {
+        return Some(c.clone());
+    }
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        if let Some(found) = first_cell(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+/// A factory that fills a view with `FileCell`s.
+pub fn factory(ctx: &AppContext, kind: CellKind, icon_px: i32, show_hidden: bool) -> gtk4::SignalListItemFactory {
+    let f = gtk4::SignalListItemFactory::new();
+    let ctx = ctx.clone();
+    f.connect_setup(move |_, item| {
+        if let Some(item) = item.downcast_ref::<ListItem>() {
+            item.set_child(Some(&FileCell::new(&ctx, kind, icon_px, show_hidden)));
+        }
+    });
+    let cell = |item: &glib::Object| {
+        let item = item.downcast_ref::<ListItem>()?.clone();
+        let cell = item.child().and_downcast::<FileCell>()?;
+        Some((item, cell))
+    };
+    f.connect_bind(move |_, item| {
+        if let Some((item, c)) = cell(item) {
+            c.bind(&item);
+        }
+    });
+    f.connect_unbind(move |_, item| {
+        if let Some((_, c)) = cell(item) {
+            c.unbind();
+        }
+    });
+    f
+}
+
+/// A picture for dragging: the icon of the item under the pointer.
+pub fn drag_picture(cell: &FileCell) -> Option<gdk::Paintable> {
+    let icon = cell.imp().icon.get()?;
+    let paint = icon.paintable()?;
+    Some(paint.current_image())
+}

@@ -1,5 +1,6 @@
 // src/fs/mod.rs — Core filesystem domain types, sorting and formatting
 pub mod archive;
+pub mod attrs;
 pub mod desktop;
 pub mod history;
 pub mod mime;
@@ -38,7 +39,7 @@ impl FileKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
     pub name: String,
     pub path: PathBuf,
@@ -182,6 +183,11 @@ pub fn format_mode(mode: u32) -> String {
     out
 }
 
+/// The size of a folder's own record says nothing about its content.
+fn shown_size(e: &FileEntry) -> u64 {
+    if e.is_dir { 0 } else { e.size_bytes }
+}
+
 /// Compares two entries for deterministic natural-ish sorting.
 pub fn compare_entries(
     a: &FileEntry,
@@ -200,9 +206,8 @@ pub fn compare_entries(
 
     let ord = match col {
         SortColumn::Name => natural_cmp(&a.name, &b.name),
-        SortColumn::Size => a
-            .size_bytes
-            .cmp(&b.size_bytes)
+        SortColumn::Size => shown_size(a)
+            .cmp(&shown_size(b))
             .then_with(|| natural_cmp(&a.name, &b.name)),
         SortColumn::Modified => a
             .modified_ts

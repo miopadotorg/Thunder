@@ -1,12 +1,16 @@
 // src/ui/mod.rs — Native GTK4 UI layer (strictly virtualized models, zero blocking I/O)
+pub mod cells;
+pub mod clipboard;
+pub mod context;
 pub mod dialogs;
+pub mod dnd;
 pub mod file_object;
-pub mod inspector;
+pub mod jobs;
+pub mod keys;
+pub mod location;
 pub mod pane;
 pub mod pathbar;
-pub mod sidebar;
-pub mod terminal_drawer;
-pub mod window;
+pub mod thumbs;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

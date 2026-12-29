@@ -1,255 +1,344 @@
-// src/ui/pathbar.rs — Interactive breadcrumb pathbar with Ctrl+L edit mode, async Tab completion,
-// and :command palette dispatch.
-use std::cell::RefCell;
+// src/ui/pathbar.rs — Breadcrumbs, and a field for paths, addresses and :commands
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Button, Entry, EventControllerKey, Label, Orientation, ScrolledWindow, Stack};
+use gtk4::{gdk, glib, Align, Box as GtkBox, Button, Entry, EventControllerKey, Label, Orientation, ScrolledWindow, Stack};
 
-use crate::fs::scanner::{complete_path_prefix, expand_tilde};
-use crate::runtime::RuntimeHub;
+use crate::fs::scanner::complete_path_prefix;
+use crate::fs::util::display_name;
+use crate::ui::context::AppContext;
+use crate::ui::dnd;
+use crate::ui::location::Location;
 
 #[derive(Debug, Clone)]
 pub enum PathBarAction {
-    Navigate(PathBuf),
+    /// A breadcrumb was clicked.
+    Go(Location),
+    /// Text was entered.
+    Typed(String),
+    /// A line starting with ":" was entered, given without the colon.
     Command(String),
+    /// Editing ended; the files should get the keyboard back.
+    Leave,
 }
 
-#[derive(Clone)]
-pub struct PathBar {
+pub struct Inner {
+    ctx: AppContext,
     pub widget: GtkBox,
     stack: Stack,
-    crumbs_box: GtkBox,
+    crumbs: GtkBox,
+    scroll: ScrolledWindow,
     entry: Entry,
-    current_path: Rc<RefCell<PathBuf>>,
-    completions: Rc<RefCell<(String, Vec<String>, usize)>>,
+    location: RefCell<Location>,
+    /// Matches for the text typed so far, and which of them is shown.
+    completions: RefCell<(Vec<String>, usize)>,
+    completing: Cell<bool>,
+    on_action: Box<dyn Fn(PathBarAction)>,
+}
+
+#[derive(Clone, glib::Downgrade)]
+pub struct PathBar(Rc<Inner>);
+
+impl std::ops::Deref for PathBar {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
 }
 
 impl PathBar {
-    pub fn new(
-        initial_path: &Path,
-        runtime: RuntimeHub,
-        on_action: impl Fn(PathBarAction) + 'static,
-    ) -> Self {
-        let on_action: Rc<dyn Fn(PathBarAction)> = Rc::new(on_action);
-        let root = GtkBox::new(Orientation::Horizontal, 4);
-        root.set_hexpand(true);
-        root.add_css_class("thunder-pathbar-pill");
+    pub fn new(ctx: &AppContext, location: Location, on_action: impl Fn(PathBarAction) + 'static) -> Self {
+        let widget = GtkBox::new(Orientation::Horizontal, 4);
+        widget.set_hexpand(true);
+        widget.add_css_class("thunder-pathbar-pill");
+
+        let crumbs = GtkBox::new(Orientation::Horizontal, 2);
+        crumbs.set_valign(Align::Center);
+        let scroll = ScrolledWindow::builder()
+            .hexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::External)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .child(&crumbs)
+            .build();
+        let entry = Entry::builder()
+            .hexpand(true)
+            .placeholder_text("Path, address or :command — Tab completes, Esc cancels")
+            .build();
+        entry.add_css_class("flat");
 
         let stack = Stack::new();
         stack.set_hexpand(true);
-
-        let crumbs_scroll = ScrolledWindow::new();
-        crumbs_scroll.set_hexpand(true);
-        crumbs_scroll.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
-        let crumbs_box = GtkBox::new(Orientation::Horizontal, 2);
-        crumbs_box.set_valign(Align::Center);
-        crumbs_scroll.set_child(Some(&crumbs_box));
-
-        let entry = Entry::new();
-        entry.set_hexpand(true);
-        entry.set_placeholder_text(Some("Path or :command  (Tab to complete, Esc to cancel)"));
-
-        let edit_btn = Button::from_icon_name("document-edit-symbolic");
-        edit_btn.set_tooltip_text(Some("Edit Path / Command (Ctrl+L)"));
-        edit_btn.set_has_frame(false);
-
-        stack.add_named(&crumbs_scroll, Some("crumbs"));
+        stack.add_named(&scroll, Some("crumbs"));
         stack.add_named(&entry, Some("edit"));
-        stack.set_visible_child_name("crumbs");
+        widget.append(&stack);
 
-        root.append(&stack);
-        root.append(&edit_btn);
+        let edit = Button::from_icon_name("document-edit-symbolic");
+        edit.set_tooltip_text(Some(&ctx.keys.tooltip("Type a path", "edit-path")));
+        edit.set_has_frame(false);
+        edit.set_focus_on_click(false);
+        widget.append(&edit);
 
-        let current_path = Rc::new(RefCell::new(initial_path.to_path_buf()));
-        let completions = Rc::new(RefCell::new((String::new(), Vec::new(), 0usize)));
-
-        let bar = Self {
-            widget: root,
+        let bar = Self(Rc::new(Inner {
+            ctx: ctx.clone(),
+            widget,
             stack,
-            crumbs_box,
+            crumbs,
+            scroll,
             entry,
-            current_path,
-            completions,
-        };
-        bar.rebuild_crumbs(initial_path, &on_action);
+            location: RefCell::new(location.clone()),
+            completions: RefCell::default(),
+            completing: Cell::new(false),
+            on_action: Box::new(on_action),
+        }));
 
-        // Toggle edit mode
-        {
-            let b = bar.clone();
-            edit_btn.connect_clicked(move |_| b.focus_edit());
-        }
+        edit.connect_clicked(glib::clone!(
+            #[weak]
+            bar,
+            move |_| if bar.is_editing() { bar.leave() } else { bar.edit(None) }
+        ));
+        // A click beside the last breadcrumb starts editing, as in other file managers.
+        let click = gtk4::GestureClick::new();
+        click.connect_released(glib::clone!(
+            #[weak]
+            bar,
+            move |_, _, _, _| bar.edit(None)
+        ));
+        bar.scroll.add_controller(click);
 
-        // Submit path or :command
-        {
-            let s = bar.stack.clone();
-            let on_act = on_action.clone();
-            bar.entry.connect_activate(move |e| {
-                let text = e.text().trim().to_string();
-                s.set_visible_child_name("crumbs");
-                if text.is_empty() {
-                    return;
+        bar.entry.connect_activate(glib::clone!(
+            #[weak]
+            bar,
+            move |e| {
+                let text = e.text().to_string();
+                bar.show_crumbs();
+                match text.trim_start().strip_prefix(':') {
+                    Some(cmd) => (bar.on_action)(PathBarAction::Command(cmd.trim().to_string())),
+                    None if text.trim().is_empty() => {}
+                    None => (bar.on_action)(PathBarAction::Typed(text)),
                 }
-                if let Some(cmd) = text.strip_prefix(':') {
-                    on_act(PathBarAction::Command(cmd.trim().to_string()));
-                } else {
-                    on_act(PathBarAction::Navigate(PathBuf::from(expand_tilde(&text))));
+                (bar.on_action)(PathBarAction::Leave);
+            }
+        ));
+        bar.entry.connect_changed(glib::clone!(
+            #[weak]
+            bar,
+            move |_| if !bar.completing.get() {
+                bar.completions.take();
+            }
+        ));
+        let keys = EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        keys.connect_key_pressed(glib::clone!(
+            #[weak]
+            bar,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, mods| match key {
+                gdk::Key::Escape => {
+                    bar.leave();
+                    glib::Propagation::Stop
                 }
-            });
-        }
-
-        // Tab-completion and Escape handling
-        let key_ctrl = EventControllerKey::new();
-        {
-            let entry_c = bar.entry.clone();
-            let stack_c = bar.stack.clone();
-            let comp_c = bar.completions.clone();
-            let rt = runtime;
-            key_ctrl.connect_key_pressed(move |_, key, _, _| {
-                if key == gtk4::gdk::Key::Escape {
-                    stack_c.set_visible_child_name("crumbs");
-                    return glib::Propagation::Stop;
+                gdk::Key::Tab | gdk::Key::ISO_Left_Tab if !mods.contains(gdk::ModifierType::CONTROL_MASK) => {
+                    bar.complete(key == gdk::Key::ISO_Left_Tab);
+                    glib::Propagation::Stop
                 }
-                if key == gtk4::gdk::Key::Tab {
-                    let typed = entry_c.text().to_string();
-                    if typed.starts_with(':') {
-                        return glib::Propagation::Stop;
-                    }
-                    // Cycle cached matches if prefix unchanged.
-                    let mut guard = comp_c.borrow_mut();
-                    if !guard.1.is_empty() && typed == guard.1[guard.2] {
-                        guard.2 = (guard.2 + 1) % guard.1.len();
-                        let next = guard.1[guard.2].clone();
-                        drop(guard);
-                        entry_c.set_text(&next);
-                        entry_c.set_position(-1);
-                        return glib::Propagation::Stop;
-                    }
-                    drop(guard);
-
-                    let (tx, rx) = async_channel::bounded(1);
-                    let typed_bg = typed.clone();
-                    rt.spawn(async move {
-                        let matches = complete_path_prefix(typed_bg, 32).await;
-                        let _ = tx.send(matches).await;
-                    });
-                    let entry_ui = entry_c.clone();
-                    let comp_ui = comp_c.clone();
-                    glib::spawn_future_local(async move {
-                        if let Ok(matches) = rx.recv().await {
-                            if let Some(first) = matches.first().cloned() {
-                                *comp_ui.borrow_mut() = (typed, matches, 0);
-                                entry_ui.set_text(&first);
-                                entry_ui.set_position(-1);
-                            }
-                        }
-                    });
-                    return glib::Propagation::Stop;
-                }
-                glib::Propagation::Proceed
-            });
-        }
-        bar.entry.add_controller(key_ctrl);
-
+                _ => glib::Propagation::Proceed,
+            }
+        ));
+        bar.entry.add_controller(keys);
+        bar.set_location(&location);
         bar
     }
 
-    pub fn focus_edit(&self) {
-        let p = self.current_path.borrow().to_string_lossy().into_owned();
-        self.entry.set_text(&p);
+    pub fn is_editing(&self) -> bool {
+        self.stack.visible_child_name().as_deref() == Some("edit")
+    }
+
+    fn show_crumbs(&self) {
+        self.stack.set_visible_child_name("crumbs");
+    }
+
+    fn leave(&self) {
+        self.show_crumbs();
+        (self.on_action)(PathBarAction::Leave);
+    }
+
+    /// Opens the text field with the current path, or with `text` and the cursor behind it.
+    pub fn edit(&self, text: Option<&str>) {
+        let current = self.location.borrow().display();
+        self.entry.set_text(text.unwrap_or(&current));
         self.stack.set_visible_child_name("edit");
         self.entry.grab_focus();
-        self.entry.select_region(0, -1);
+        if text.is_some() {
+            self.entry.set_position(-1);
+        } else {
+            self.entry.select_region(0, -1);
+        }
     }
 
-    pub fn set_path(&self, path: &Path, archive_inner: Option<&str>, on_action: &Rc<dyn Fn(PathBarAction)>) {
-        *self.current_path.borrow_mut() = path.to_path_buf();
-        self.stack.set_visible_child_name("crumbs");
-        self.rebuild_crumbs(path, on_action);
-        if let Some(inner) = archive_inner {
-            if !inner.is_empty() {
-                let sep = Label::new(Some("▸"));
-                sep.add_css_class("dim-label");
-                self.crumbs_box.append(&sep);
-                let lbl = Label::new(Some(inner));
-                lbl.add_css_class("thunder-badge");
-                self.crumbs_box.append(&lbl);
+    fn complete(&self, backwards: bool) {
+        {
+            let mut c = self.completions.borrow_mut();
+            let n = c.0.len();
+            if n > 1 {
+                c.1 = (c.1 + if backwards { n - 1 } else { 1 }) % n;
+                let text = c.0[c.1].clone();
+                drop(c);
+                return self.show_completion(&text);
             }
         }
-    }
-
-    fn rebuild_crumbs(&self, path: &Path, on_action: &Rc<dyn Fn(PathBarAction)>) {
-        while let Some(child) = self.crumbs_box.first_child() {
-            self.crumbs_box.remove(&child);
+        let typed = self.entry.text().to_string();
+        if typed.starts_with(':') || typed.contains("://") {
+            return;
         }
-
-        let mut acc = PathBuf::from("/");
-        let home_dir = dirs::home_dir();
-
-        if let Some(ref h) = home_dir {
-            if path.starts_with(h) {
-                let home_btn = Button::new();
-                home_btn.add_css_class("thunder-breadcrumb-btn");
-                home_btn.set_has_frame(false);
-                let hb = GtkBox::new(Orientation::Horizontal, 4);
-                hb.append(&gtk4::Image::from_icon_name("user-home-symbolic"));
-                hb.append(&Label::new(Some("~")));
-                home_btn.set_child(Some(&hb));
-                let target = h.clone();
-                let on_act = on_action.clone();
-                home_btn.connect_clicked(move |_| on_act(PathBarAction::Navigate(target.clone())));
-                self.crumbs_box.append(&home_btn);
-
-                if let Ok(rel) = path.strip_prefix(h) {
-                    acc = h.clone();
-                    for comp in rel.components() {
-                        if let std::path::Component::Normal(seg) = comp {
-                            acc.push(seg);
-                            let sep = Label::new(Some("›"));
-                            sep.set_opacity(0.45);
-                            self.crumbs_box.append(&sep);
-
-                            let btn = Button::with_label(&seg.to_string_lossy());
-                            btn.add_css_class("thunder-breadcrumb-btn");
-                            btn.set_has_frame(false);
-                            let target = acc.clone();
-                            let on_act = on_action.clone();
-                            btn.connect_clicked(move |_| on_act(PathBarAction::Navigate(target.clone())));
-                            self.crumbs_box.append(&btn);
-                        }
-                    }
-                }
+        let base = self.location.borrow().nearest_folder();
+        let prefix = match typed.as_str() {
+            "~" => "~/".to_string(),
+            t if t.starts_with('/') || t.starts_with("~/") => t.to_string(),
+            t => format!("{}/{t}", base.to_string_lossy().trim_end_matches('/')),
+        };
+        let bar = self.clone();
+        glib::spawn_future_local(async move {
+            let Ok(found) = bar.ctx.runtime.spawn(complete_path_prefix(prefix, 100)).await else { return };
+            // The user may have typed on, or left.
+            if bar.entry.text() != typed || !bar.is_editing() {
                 return;
             }
-        }
-
-        let root_btn = Button::with_label("/");
-        root_btn.add_css_class("thunder-breadcrumb-btn");
-        root_btn.set_has_frame(false);
-        {
-            let on_act = on_action.clone();
-            let target = PathBuf::from("/");
-            root_btn.connect_clicked(move |_| on_act(PathBarAction::Navigate(target.clone())));
-        }
-        self.crumbs_box.append(&root_btn);
-
-        for comp in path.components() {
-            if let std::path::Component::Normal(seg) = comp {
-                acc.push(seg);
-                let sep = Label::new(Some("›"));
-                sep.set_opacity(0.5);
-                self.crumbs_box.append(&sep);
-
-                let btn = Button::with_label(&seg.to_string_lossy());
-                btn.add_css_class("thunder-breadcrumb-btn");
-                btn.set_has_frame(false);
-                let target = acc.clone();
-                let on_act = on_action.clone();
-                btn.connect_clicked(move |_| on_act(PathBarAction::Navigate(target.clone())));
-                self.crumbs_box.append(&btn);
+            let Some(first) = found.first().cloned() else { return bar.entry.error_bell() };
+            // First as far as all matches agree, then one after the other.
+            let common = common_prefix(&found);
+            if found.len() > 1 && common.chars().count() > crate::fs::scanner::expand_tilde(&typed).chars().count() {
+                return bar.show_completion(&common);
             }
+            // With a single match there is nothing to cycle through: the next Tab looks inside it.
+            bar.completions.replace(if found.len() > 1 { (found, 0) } else { Default::default() });
+            bar.show_completion(&first);
+        });
+    }
+
+    fn show_completion(&self, text: &str) {
+        self.completing.set(true);
+        self.entry.set_text(text);
+        self.entry.set_position(-1);
+        self.completing.set(false);
+    }
+
+    pub fn set_location(&self, location: &Location) {
+        self.location.replace(location.clone());
+        self.show_crumbs();
+        while let Some(c) = self.crumbs.first_child() {
+            self.crumbs.remove(&c);
         }
+        let steps = crumbs(location, dirs::home_dir().as_deref());
+        let last = steps.len() - 1;
+        for (i, (label, target)) in steps.into_iter().enumerate() {
+            if i > 0 {
+                let sep = Label::new(Some("›"));
+                sep.add_css_class("dim-label");
+                self.crumbs.append(&sep);
+            }
+            let button = match label.as_str() {
+                "/" => Button::from_icon_name("drive-harddisk-symbolic"),
+                "~" => Button::from_icon_name("user-home-symbolic"),
+                _ if target == Location::Trash => Button::from_icon_name("user-trash-symbolic"),
+                _ => Button::new(),
+            };
+            if button.child().is_none() {
+                let l = Label::new(Some(&label));
+                l.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+                l.set_max_width_chars(28);
+                button.set_child(Some(&l));
+            }
+            button.add_css_class("thunder-breadcrumb-btn");
+            if i == last {
+                button.add_css_class("thunder-breadcrumb-current");
+            }
+            button.set_focus_on_click(false);
+            button.set_tooltip_text(Some(&target.display()));
+            if let Some(dir) = target.folder().map(Path::to_path_buf) {
+                let dest = dir.clone();
+                button.add_controller(dnd::drop_target(&self.ctx, move |_, _, _| Some(dnd::Dest::Folder(dest.clone()))));
+            }
+            button.connect_clicked(glib::clone!(
+                #[weak(rename_to = bar)]
+                self,
+                move |_| (bar.on_action)(PathBarAction::Go(target.clone()))
+            ));
+            self.crumbs.append(&button);
+        }
+        // Keep the end of a long path in view.
+        let adj = self.scroll.hadjustment();
+        glib::idle_add_local_once(move || adj.set_value(adj.upper()));
+    }
+}
+
+fn common_prefix(all: &[String]) -> String {
+    let mut out: Vec<char> = all.first().map(|s| s.chars().collect()).unwrap_or_default();
+    for s in all {
+        let same = out.iter().zip(s.chars()).take_while(|(a, b)| **a == *b).count();
+        out.truncate(same);
+    }
+    out.into_iter().collect()
+}
+
+/// The way to a location, as labels and what each of them opens.
+fn crumbs(location: &Location, home: Option<&Path>) -> Vec<(String, Location)> {
+    let folder = match location {
+        Location::Trash => return vec![("Trash".into(), Location::Trash)],
+        Location::Dir(p) => p.clone(),
+        Location::Archive { file, .. } => file.parent().map(PathBuf::from).unwrap_or_default(),
+    };
+    let start = home.filter(|h| folder.starts_with(h) && *h != Path::new("/"));
+    let mut out: Vec<(String, Location)> = folder
+        .ancestors()
+        .take_while(|p| start.is_none_or(|h| p.starts_with(h)))
+        .map(|p| {
+            let label = if Some(p) == start { "~".into() } else if p.parent().is_none() { "/".into() } else { display_name(p) };
+            (label, Location::Dir(p.to_path_buf()))
+        })
+        .collect();
+    out.reverse();
+    if let Location::Archive { file, inner } = location {
+        out.push((display_name(file), Location::Archive { file: file.clone(), inner: String::new() }));
+        for (i, _) in inner.match_indices('/').chain((!inner.is_empty()).then_some((inner.len(), ""))) {
+            let path = &inner[..i];
+            let label = path.rsplit('/').next().unwrap_or(path).to_string();
+            out.push((label, Location::Archive { file: file.clone(), inner: path.to_string() }));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(l: Location) -> Vec<String> {
+        crumbs(&l, Some(Path::new("/home/u"))).into_iter().map(|c| c.0).collect()
+    }
+
+    #[test]
+    fn breadcrumbs_start_at_home_or_root() {
+        assert_eq!(labels(Location::Dir("/home/u/a/b".into())), ["~", "a", "b"]);
+        assert_eq!(labels(Location::Dir("/home".into())), ["/", "home"]);
+        assert_eq!(labels(Location::Dir("/".into())), ["/"]);
+        assert_eq!(labels(Location::Trash), ["Trash"]);
+    }
+
+    #[test]
+    fn breadcrumbs_lead_into_archives() {
+        let l = Location::Archive { file: "/x/y.zip".into(), inner: "one/two".into() };
+        let all = crumbs(&l, None);
+        assert_eq!(all.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["/", "x", "y.zip", "one", "two"]);
+        assert_eq!(all[3].1, Location::Archive { file: "/x/y.zip".into(), inner: "one".into() });
+        assert_eq!(all[4].1, l);
+    }
+
+    #[test]
+    fn completion_stops_where_matches_differ() {
+        let all = ["/a/photos/".to_string(), "/a/phone.txt".into()];
+        assert_eq!(common_prefix(&all), "/a/pho");
     }
 }

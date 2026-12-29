@@ -80,6 +80,16 @@ impl UndoEntry {
         }
     }
 
+    /// Items this entry gave a new path, as `(from, to)`.
+    fn moves(&self, out: &mut Vec<(PathBuf, PathBuf)>) {
+        match self {
+            UndoEntry::Rename { from, to } => out.push((from.clone(), to.clone())),
+            UndoEntry::BulkRename { pairs } | UndoEntry::Move { pairs } => out.extend(pairs.iter().cloned()),
+            UndoEntry::Group(v) => v.iter().for_each(|e| e.moves(out)),
+            _ => {}
+        }
+    }
+
     fn touched(&self, out: &mut Vec<PathBuf>) {
         let mut add = |p: &Path| out.extend(p.parent().map(Path::to_path_buf));
         match self {
@@ -162,6 +172,19 @@ impl UndoHistory {
 
     pub fn can_redo(&self) -> bool {
         !self.inner.redo.lock().is_empty()
+    }
+
+    /// The renames and moves the next undo or redo is going to make, as `(from, to)`.
+    pub fn next_moves(&self, redo: bool) -> Vec<(PathBuf, PathBuf)> {
+        let stack = if redo { &self.inner.redo } else { &self.inner.undo };
+        let mut moves = Vec::new();
+        if let Some(r) = stack.lock().last() {
+            r.entry.moves(&mut moves);
+        }
+        if !redo {
+            moves.iter_mut().for_each(|(from, to)| std::mem::swap(from, to));
+        }
+        moves
     }
 
     pub fn peek_undo_label(&self) -> Option<&'static str> {
