@@ -177,6 +177,14 @@ impl FileCell {
         self.imp().icon.get().is_some()
     }
 
+    /// Whether a horizontal position in the cell is on the icon or the name, and not after it.
+    pub fn is_picture_or_name(&self, x: f32) -> bool {
+        let Some(label) = self.imp().label.get() else { return false };
+        let Some(b) = label.compute_bounds(self) else { return false };
+        let (left, right) = (label.layout_offsets().0 as f32, label.layout().pixel_size().0 as f32);
+        if self.orientation() == Orientation::Vertical { true } else { x <= b.x() + left + right }
+    }
+
     pub fn is_selected(&self) -> bool {
         self.imp().list_item.upgrade().is_some_and(|l| l.is_selected())
     }
@@ -326,6 +334,10 @@ pub fn factory(ctx: &AppContext, kind: CellKind, icon_px: i32, show_hidden: bool
 /// A picture for dragging: the icon of the item under the pointer.
 pub fn drag_picture(cell: &FileCell) -> Option<gdk::Paintable> {
     let icon = cell.imp().icon.get()?;
-    let paint = icon.paintable()?;
-    Some(paint.current_image())
+    if let Some(picture) = icon.paintable() {
+        return Some(picture.current_image());
+    }
+    let theme = gtk4::IconTheme::for_display(&WidgetExt::display(cell));
+    let (px, scale) = (icon.pixel_size().clamp(24, 48), icon.scale_factor());
+    Some(theme.lookup_by_gicon(&icon.gicon()?, px, scale, icon.direction(), gtk4::IconLookupFlags::empty()).upcast())
 }

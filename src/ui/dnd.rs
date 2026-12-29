@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use gtk4::prelude::*;
-use gtk4::{gdk, DropTarget, Widget};
+use gtk4::{gdk, glib, DropTarget, Widget};
 
 use crate::fs::ops::{FileOpKind, JobProgress};
 use crate::fs::util::is_same_or_inside;
@@ -117,8 +117,11 @@ pub fn drop_target(ctx: &AppContext, dest: impl Fn(&Widget, f64, f64) -> Option<
     target.connect_leave(move |t| highlight(t, false));
     let ctx = ctx.clone();
     target.connect_drop(move |t, value, x, y| {
-        highlight(t, false);
-        let (Some((dest, action)), Ok(list)) = (choose(t, x, y), value.get::<gdk::FileList>()) else { return false };
+        let chosen = choose(t, x, y);
+        // GTK does not say that the pointer left when files are dropped, but it is all the same
+        // for whoever marked something.
+        t.emit_by_name::<()>("leave", &[]);
+        let (Some((dest, action)), Ok(list)) = (chosen, value.get::<gdk::FileList>()) else { return false };
         let files = paths_of(&list);
         if action.is_empty() || files.is_empty() {
             return false;
@@ -127,4 +130,22 @@ pub fn drop_target(ctx: &AppContext, dest: impl Fn(&Widget, f64, f64) -> Option<
         true
     });
     target
+}
+
+/// Shows the picture of a dragged item under the pointer, and how many there are if it is
+/// not the only one.
+pub fn show_dragged(drag: &gdk::Drag, picture: &gdk::Paintable, n: u64) {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    row.add_css_class("thunder-drag");
+    row.append(&gtk4::Image::builder().paintable(picture).pixel_size(picture.intrinsic_width().clamp(24, 48)).build());
+    if n > 1 {
+        row.append(&gtk4::Label::builder().label(n.to_string()).valign(gtk4::Align::End).build());
+    }
+    // The drag source sets its own picture once its handlers have run.
+    let drag = drag.clone();
+    glib::idle_add_local_once(move || {
+        if let Ok(icon) = gtk4::DragIcon::for_drag(&drag).downcast::<gtk4::DragIcon>() {
+            icon.set_child(Some(&row));
+        }
+    });
 }

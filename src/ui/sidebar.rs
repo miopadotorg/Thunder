@@ -118,15 +118,16 @@ impl Sidebar {
         let column = || GtkBox::new(Orientation::Vertical, 1);
         let (places, devices, network, bookmarks) = (column(), column(), column(), column());
         let all = column();
-        let bookmarks_title = section_label("BOOKMARKS");
+        let bookmarks_section = column();
+        bookmarks_section.append(&section_label("BOOKMARKS"));
+        bookmarks_section.append(&bookmarks);
         all.append(&section_label("PLACES"));
         all.append(&places);
+        all.append(&bookmarks_section);
         all.append(&section_label("DEVICES"));
         all.append(&devices);
         all.append(&section_label("NETWORK"));
         all.append(&network);
-        all.append(&bookmarks_title);
-        all.append(&bookmarks);
         let places_scroll =
             ScrolledWindow::builder().vexpand(true).hscrollbar_policy(gtk4::PolicyType::Never).child(&all).build();
 
@@ -180,7 +181,7 @@ impl Sidebar {
             s.stack.set_visible_child_name(if b.is_active() { "tree" } else { "places" });
             s.sync_tree();
         });
-        bookmarks_title.add_controller(sidebar.bookmark_drop());
+        bookmarks_section.add_controller(sidebar.bookmark_drop());
         sidebar.add_menu_actions();
         sidebar.fill_places();
         sidebar.fill_devices();
@@ -395,7 +396,7 @@ impl Sidebar {
             self.bookmarks.append(&row);
         }
         if list.is_empty() {
-            let empty = Label::builder().label("Drop folders on the title above").xalign(0.0).margin_start(8).wrap(true).build();
+            let empty = Label::builder().label("Drop folders here").xalign(0.0).margin_start(8).wrap(true).build();
             empty.add_css_class("dim-label");
             self.bookmarks.append(&empty);
         }
@@ -403,7 +404,7 @@ impl Sidebar {
         self.mark_active();
     }
 
-    /// Folders dropped on the title become bookmarks.
+    /// Folders dropped on the section, but not on one of its rows, become bookmarks.
     fn bookmark_drop(&self) -> DropTarget {
         let target = DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY | gdk::DragAction::MOVE);
         let ctx = self.ctx.clone();

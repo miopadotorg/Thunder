@@ -877,6 +877,10 @@ impl ThunderWindow {
                 });
                 Ok(())
             }
+            "cd" => {
+                self.pane().go(if arg.is_empty() { "~" } else { arg });
+                Ok(())
+            }
             "rename" => run(if self.pane().selected().is_empty() { "bulk-rename" } else { "rename" }),
             "opacity" => {
                 let v = arg.trim_end_matches('%').parse::<f64>().ok();

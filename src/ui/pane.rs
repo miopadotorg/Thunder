@@ -300,7 +300,7 @@ impl FilePane {
         message.append(&message_icon);
         message.append(&message_label);
         message.set_visible(false);
-        let overlay = Overlay::builder().child(&scroll).vexpand(true).build();
+        let overlay = Overlay::builder().child(&scroll).vexpand(true).css_classes(["thunder-files"]).build();
         overlay.add_overlay(&message);
         let rest = GtkBox::builder().focusable(true).can_target(false).visible(false).build();
         rest.set_halign(Align::Start);
@@ -585,7 +585,23 @@ impl FilePane {
         ));
         self.overlay.add_controller(wheel);
 
+        // GTK puts the selection rectangle under the pointer as soon as the button is pressed, and
+        // from then on it hides the item from the drag below. Dragging an icon or a name moves
+        // files, so there is no rectangle for those.
+        let press = GestureClick::builder().button(1).propagation_phase(gtk4::PropagationPhase::Capture).build();
+        press.connect_pressed(glib::clone!(
+            #[weak(rename_to = pane)]
+            self,
+            move |_, _, x, y| {
+                let select = !pane.on_item(x, y);
+                pane.column_view.set_enable_rubberband(select);
+                pane.grid_view.set_enable_rubberband(select);
+            }
+        ));
+        self.overlay.add_controller(press);
+
         // Drag files out
+        let picture = Rc::new(RefCell::new(None));
         let drag = DragSource::new();
         drag.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE | gdk::DragAction::LINK);
         // The pointer has to be on an icon or a name; elsewhere, dragging selects.
@@ -593,6 +609,8 @@ impl FilePane {
         drag.connect_prepare(glib::clone!(
             #[weak(rename_to = pane)]
             self,
+            #[strong]
+            picture,
             #[upgrade_or_default]
             move |d, x, y| {
                 let cell = pane.cell_at(x, y).filter(|_| pane.on_item(x, y))?;
@@ -604,11 +622,22 @@ impl FilePane {
                 }
                 if let Some(icon) = drag_picture(&cell) {
                     d.set_icon(Some(&icon), 8, 8);
+                    picture.replace(Some(icon));
                 }
                 Some(files_provider(&pane.selected_paths()))
             }
         ));
-        self.scroll.add_controller(drag);
+        drag.connect_drag_begin(glib::clone!(
+            #[weak(rename_to = pane)]
+            self,
+            move |_, drag| {
+                let n = pane.selection.selection().size();
+                if let Some(icon) = picture.take() {
+                    dnd::show_dragged(drag, &icon, n);
+                }
+            }
+        ));
+        self.overlay.add_controller(drag);
 
         // Drop files in
         let drop = dnd::drop_target(
@@ -620,14 +649,12 @@ impl FilePane {
                 move |_, x, y| pane.drop_dest(x, y)
             ),
         );
-        self.overlay.add_controller(drop);
-        let leave = gtk4::DropControllerMotion::new();
-        leave.connect_leave(glib::clone!(
+        drop.connect_leave(glib::clone!(
             #[weak(rename_to = pane)]
             self,
             move |_| pane.mark_drop_cell(None)
         ));
-        self.overlay.add_controller(leave);
+        self.overlay.add_controller(drop);
     }
 
     /// The file at a point of the area that shows the files.
@@ -638,11 +665,13 @@ impl FilePane {
     }
 
     /// Whether the point is on an item's icon or name, and not only in its row.
+    /// For selected items, the space after the name counts too.
     fn on_item(&self, x: f64, y: f64) -> bool {
         let Some(mut w) = self.overlay.pick(x, y, gtk4::PickFlags::DEFAULT) else { return false };
         loop {
             if let Some(c) = w.downcast_ref::<FileCell>() {
-                return c.has_icon();
+                let at = self.overlay.compute_point(c, &gtk4::graphene::Point::new(x as f32, y as f32));
+                return c.has_icon() && (c.is_selected() || at.is_some_and(|p| c.is_picture_or_name(p.x())));
             }
             match w.parent() {
                 Some(p) => w = p,
@@ -667,6 +696,11 @@ impl FilePane {
     }
 
     fn mark_drop_cell(&self, cell: Option<FileCell>) {
+        if cell.is_some() {
+            self.overlay.add_css_class("thunder-drop-inside");
+        } else {
+            self.overlay.remove_css_class("thunder-drop-inside");
+        }
         if let Some(c) = &cell {
             c.add_css_class("thunder-drop");
         }
@@ -1829,6 +1863,10 @@ impl FilePane {
     pub fn set_sort(&self, (column, order): Sort) {
         let col = column.and_then(|c| self.columns.iter().find(|(id, _)| *id == c)).map_or(&self.name_column, |(_, c)| c);
         let order = if order == SortOrder::Descending { gtk4::SortType::Descending } else { gtk4::SortType::Ascending };
+        if self.column_view.sorter().and_downcast::<gtk4::ColumnViewSorter>().and_then(|s| s.primary_sort_column()).as_ref() != Some(col) {
+            // GTK leaves the arrow on the old column otherwise.
+            self.column_view.sort_by_column(None, order);
+        }
         self.column_view.sort_by_column(Some(col), order);
     }
 

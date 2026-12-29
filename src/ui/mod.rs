@@ -693,6 +693,34 @@ window.thunder-dialog headerbar {{
     box-shadow: inset 0 0 0 2px {accent};
 }}
 
+/* The default theme turns the text of buttons green. */
+window.thunder-window button:drop(active) {{
+    color: inherit;
+    border-color: {accent};
+    box-shadow: inset 0 0 0 1px {accent};
+}}
+
+.thunder-files.thunder-drop {{
+    background-color: alpha({accent}, 0.06);
+}}
+
+.thunder-files.thunder-drop-inside {{
+    background: none;
+    box-shadow: none;
+}}
+
+.thunder-drag {{
+    background: none;
+}}
+
+.thunder-drag label {{
+    background-color: {accent};
+    color: #ffffff;
+    border-radius: 99px;
+    padding: 1px 7px;
+    font-weight: bold;
+}}
+
 .thunder-cut {{
     opacity: 0.5;
 }}

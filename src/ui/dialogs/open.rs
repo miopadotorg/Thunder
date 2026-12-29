@@ -140,6 +140,29 @@ pub fn open_with_dialog(
         });
     }
     {
+        // The arrow keys choose an application while the search field keeps the focus.
+        let (list, keys) = (list.clone(), gtk4::EventControllerKey::new());
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let step = match key {
+                gtk4::gdk::Key::Down | gtk4::gdk::Key::KP_Down => 1,
+                gtk4::gdk::Key::Up | gtk4::gdk::Key::KP_Up => -1,
+                _ => return glib::Propagation::Proceed,
+            };
+            let mut i = list.selected_row().map_or(-1, |r| r.index()) + step;
+            while let Some(row) = list.row_at_index(i) {
+                if row.is_child_visible() {
+                    list.select_row(Some(&row));
+                    show_row(&row);
+                    break;
+                }
+                i += step;
+            }
+            glib::Propagation::Stop
+        });
+        search.add_controller(keys);
+    }
+    {
         let l = launch.clone();
         list.connect_row_activated(move |_, row| l(row.index()));
     }
@@ -256,4 +279,13 @@ pub async fn mount_uri(parent: Option<&Window>, uri: &str) -> Result<PathBuf, St
     gio::File::for_uri(uri)
         .path()
         .ok_or_else(|| "Connected, but the server is not available as a folder. Install gvfs-fuse.".into())
+}
+
+/// Scrolls the list so that a row can be seen.
+fn show_row(row: &gtk4::ListBoxRow) {
+    let Some(scroll) = row.ancestor(ScrolledWindow::static_type()).and_downcast::<ScrolledWindow>() else { return };
+    let Some(list) = row.parent() else { return };
+    if let Some(b) = row.compute_bounds(&list) {
+        scroll.vadjustment().clamp_page(f64::from(b.y()), f64::from(b.y() + b.height()));
+    }
 }
