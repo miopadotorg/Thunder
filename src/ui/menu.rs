@@ -20,7 +20,12 @@ pub fn popup(parent: &impl IsA<Widget>, menu: &gio::Menu, x: f64, y: f64) -> Pop
     pop.set_has_arrow(false);
     pop.set_halign(Align::Start);
     pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-    pop.connect_closed(|p| {
+    let focus = parent.root().and_then(|r| r.focus()).map(|f| f.downgrade());
+    pop.connect_closed(move |p| {
+        // GTK would give the focus to the first button it finds.
+        if let Some(f) = focus.as_ref().and_then(|f| f.upgrade()) {
+            f.grab_focus();
+        }
         // The chosen item still has to find its action through the parent.
         let p = p.clone();
         glib::idle_add_local_once(move || p.unparent());

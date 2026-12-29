@@ -137,6 +137,8 @@ pub struct PaneInner {
     overlay: Overlay,
     scroll: ScrolledWindow,
     message: GtkBox,
+    /// Has the keyboard focus while there are no files that could have it.
+    rest: GtkBox,
     message_icon: Image,
     message_label: Label,
     column_view: ColumnView,
@@ -268,7 +270,7 @@ impl FilePane {
         column_view.set_single_click_activate(ctx.cfg.single_click);
         // Column headers only choose the order; the list is sorted by `sorter`.
         let any_order = || CustomSorter::new(|_, _| gtk4::Ordering::Equal);
-        let name_column = ColumnViewColumn::builder().title("Name").expand(true).resizable(true).sorter(&any_order()).build();
+        let name_column = ColumnViewColumn::builder().title("Name").expand(true).fixed_width(180).resizable(true).sorter(&any_order()).build();
         column_view.append_column(&name_column);
         let columns: Vec<_> = Column::ALL
             .into_iter()
@@ -300,6 +302,10 @@ impl FilePane {
         message.set_visible(false);
         let overlay = Overlay::builder().child(&scroll).vexpand(true).build();
         overlay.add_overlay(&message);
+        let rest = GtkBox::builder().focusable(true).can_target(false).visible(false).build();
+        rest.set_halign(Align::Start);
+        rest.set_valign(Align::Start);
+        overlay.add_overlay(&rest);
 
         let mut tabs: Vec<Tab> = setup.tabs.into_iter().map(Tab::new).collect();
         if tabs.is_empty() {
@@ -323,6 +329,7 @@ impl FilePane {
             overlay,
             scroll,
             message,
+            rest,
             message_icon,
             message_label,
             column_view,
@@ -783,6 +790,9 @@ impl FilePane {
     }
 
     fn clear(&self) {
+        if self.has_focus() {
+            self.rest_focus();
+        }
         self.store.remove_all();
         self.by_path.borrow_mut().clear();
     }
@@ -1055,6 +1065,9 @@ impl FilePane {
             self.sort_model.set_incremental(self.store.n_items() as usize + objects.len() > SORT_AT_ONCE as usize);
             self.store.splice(self.store.n_items(), 0, &objects);
             self.message.set_visible(false);
+            if self.rest.has_focus() {
+                self.focus_files();
+            }
         }
         self.select_pending();
     }
@@ -1065,6 +1078,10 @@ impl FilePane {
         }
         // The item after the last removed one gets the focus, so that Delete can be pressed again.
         let next = self.cursor().filter(|c| self.path_at(*c).is_some_and(|p| gone.contains(&p)));
+        let had_focus = self.has_focus();
+        if had_focus && next.is_some() {
+            self.rest_focus();
+        }
         {
             let mut map = self.by_path.borrow_mut();
             gone.iter().for_each(|p| {
@@ -1089,9 +1106,11 @@ impl FilePane {
         }
         let n = self.selection.n_items();
         if let (Some(pos), true) = (next, n > 0) {
-            let had_focus = self.has_focus();
             if self.selection.selection().is_empty() {
                 self.show_position(pos.min(n - 1), true, had_focus);
+            }
+            if self.rest.has_focus() {
+                self.focus_files();
             }
         }
     }
@@ -1928,7 +1947,7 @@ impl FilePane {
     }
 
     pub fn has_focus(&self) -> bool {
-        self.widget.root().and_then(|r| r.focus()).is_some_and(|f| f.is_ancestor(&self.scroll))
+        self.widget.root().and_then(|r| r.focus()).is_some_and(|f| f.is_ancestor(&self.scroll) || f == self.rest)
     }
 
     /// Whether moving the keyboard focus to the files would not interrupt typing.
@@ -1940,9 +1959,20 @@ impl FilePane {
     }
 
     pub fn focus_files(&self) {
-        if !self.has_focus() {
-            self.view_widget().grab_focus();
+        if self.rest.has_focus() || !self.has_focus() {
+            if self.selection.n_items() > 0 && self.view_widget().grab_focus() {
+                self.rest.set_visible(false);
+            } else {
+                self.rest_focus();
+            }
         }
+    }
+
+    /// Keeps the keyboard focus in this pane although no file can have it. Otherwise it would
+    /// jump to some button, and the next key press would go there.
+    fn rest_focus(&self) {
+        self.rest.set_visible(true);
+        self.rest.grab_focus();
     }
 
     /// Position of the item with the keyboard focus, or else of the first selected one.

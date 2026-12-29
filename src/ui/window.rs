@@ -166,7 +166,7 @@ impl ThunderWindow {
         views.add_css_class("linked");
         views.append(&toggle("view-list-symbolic", "List", "view-list"));
         views.append(&toggle("view-grid-symbolic", "Icons", "view-grid"));
-        views.append(&toggle("view-continuous-symbolic", "Compact", "view-compact"));
+        views.append(&toggle("view-app-grid-symbolic", "Compact", "view-compact"));
         let menu_button = |icon: &str, tip: &str| {
             MenuButton::builder().icon_name(icon).tooltip_text(tip).focus_on_click(false).build()
         };
@@ -222,7 +222,12 @@ impl ThunderWindow {
         // Messages that go away by themselves
         let toast_box = GtkBox::new(Orientation::Horizontal, 10);
         toast_box.add_css_class("thunder-toast");
-        let toast_label = Label::builder().wrap(true).max_width_chars(70).xalign(0.0).build();
+        let toast_label = Label::builder()
+            .wrap(true)
+            .natural_wrap_mode(gtk4::NaturalWrapMode::None)
+            .max_width_chars(70)
+            .xalign(0.0)
+            .build();
         let toast_undo = Button::builder().label("Undo").focus_on_click(false).valign(Align::Center).build();
         let toast_close = Button::builder().icon_name("window-close-symbolic").has_frame(false).focus_on_click(false).build();
         toast_close.set_valign(Align::Center);

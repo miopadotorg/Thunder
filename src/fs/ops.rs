@@ -934,7 +934,7 @@ impl Job {
             if self.ctl.is_cancelled() {
                 break;
             }
-            self.files_total += walkdir::WalkDir::new(t).into_iter().flatten().count();
+            self.files_total += crate::fs::util::walk(t).into_iter().flatten().count();
         }
         for t in targets {
             self.touch_parent(t);
@@ -969,7 +969,7 @@ impl Job {
 
     fn empty_trash(&mut self, roots: &[PathBuf]) -> Result<()> {
         for r in roots {
-            self.files_total += walkdir::WalkDir::new(r.join("files")).min_depth(1).into_iter().count();
+            self.files_total += crate::fs::util::walk(&r.join("files")).min_depth(1).into_iter().count();
         }
         let mut first_err = None;
         for r in roots {

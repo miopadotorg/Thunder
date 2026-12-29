@@ -221,3 +221,20 @@ fn cancelling_and_corrupt_archives_leave_nothing_behind() {
     assert!(extract_to_new(&tgz, &work, &mut |_, _| true).is_err());
     assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
 }
+
+#[test]
+fn links_that_are_compressed_themselves_stay_links() {
+    let t = TempDir::new().unwrap();
+    write(&t.path().join("dir/inside.txt"), "x");
+    symlink("dir", t.path().join("dir link")).unwrap();
+    symlink("nowhere", t.path().join("broken link")).unwrap();
+    let sources = [t.path().join("dir link"), t.path().join("broken link")];
+    for name in ["a.tar.gz", "a.zip"] {
+        let archive = t.path().join(name);
+        create_archive(&sources, &archive, &mut |_, _| true).unwrap();
+        let out = t.path().join(format!("out of {name}"));
+        extract_archive_sync(&archive, &out).unwrap();
+        assert_eq!(std::fs::read_link(out.join("dir link")).unwrap(), Path::new("dir"), "{name}");
+        assert_eq!(std::fs::read_link(out.join("broken link")).unwrap(), Path::new("nowhere"), "{name}");
+    }
+}

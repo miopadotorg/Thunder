@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use crate::error::{Result, ThunderError};
 use crate::fs::renamer::rename_pairs;
 use crate::fs::trash::{move_to_trash_sync, restore_sync};
-use crate::fs::util::{copy_tree, exists, move_merge, remove_tree, rename_entry};
+use crate::fs::util::{copy_tree, exists, move_merge, remove_tree, rename_entry, walk};
 
 #[derive(Debug, Clone)]
 pub enum UndoEntry {
@@ -428,7 +428,7 @@ fn remove_created(path: &Path, at: (i64, i64)) -> Result<()> {
     if !exists(path) {
         return Ok(());
     }
-    for e in walkdir::WalkDir::new(path).follow_links(false) {
+    for e in walk(path) {
         let e = e.map_err(|e| ThunderError::Op(e.to_string()))?;
         let m = e.metadata().map_err(|e| ThunderError::Op(e.to_string()))?;
         if (m.ctime(), m.ctime_nsec()) > at {

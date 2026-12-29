@@ -252,3 +252,25 @@ fn bulk_rename_rolls_back_when_a_target_appears_after_the_preview() {
     assert_eq!(names(t.path()), ["1.txt", "2.txt", "x2.txt"]);
     assert_eq!(read(&t.path().join("x2.txt")), "someone else's");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copied_links_can_be_undone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    std::fs::create_dir_all(src.join("dir")).unwrap();
+    std::fs::create_dir(&dst).unwrap();
+    write(&src.join("a.txt"), "a");
+    let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, src.join(name)).unwrap();
+    link("a.txt", "file link");
+    link("dir", "dir link");
+    link("nowhere", "broken link");
+    let sources = ["a.txt", "file link", "dir link", "broken link", "dir"].map(|n| src.join(n)).to_vec();
+
+    let m = mgr();
+    run(&m, FileOpKind::Copy { sources, dest_dir: dst.clone() }, None).await;
+    assert_eq!(names(&dst).len(), 5);
+    m.history.undo().await.unwrap();
+    assert_eq!(names(&dst), Vec::<String>::new());
+    m.history.redo().await.unwrap();
+    assert_eq!(names(&dst).len(), 5);
+}

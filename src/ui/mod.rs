@@ -292,6 +292,28 @@ window.thunder-window headerbar button {{
     min-width: 28px;
     padding: 2px 6px;
     margin: 2px 1px;
+    border-color: transparent;
+    border-radius: {radius}px;
+    background-color: transparent;
+}}
+
+window.thunder-window headerbar button:hover {{
+    background-color: {pill_bg};
+}}
+
+window.thunder-window headerbar button:checked,
+window.thunder-window button.toggle:checked {{
+    background-color: {active_bg};
+    background-image: none;
+    border-color: alpha({accent}, 0.45);
+}}
+
+.thunder-sidebar .linked > button {{
+    background-color: {pill_bg};
+    background-image: none;
+    border-color: {border_css};
+    box-shadow: none;
+    min-height: 26px;
 }}
 
 /* Keep internal list/grid layers transparent so compositor blur shines through */
@@ -626,6 +648,14 @@ window.thunder-dialog popover > arrow {{
     border: 1px solid {border_css};
 }}
 
+window.thunder-window popover modelbutton {{
+    min-height: 26px;
+}}
+
+window.thunder-window popover separator {{
+    margin: 3px 0;
+}}
+
 window.thunder-window popover modelbutton:hover,
 window.thunder-window popover modelbutton:selected {{
     background-color: {active_bg};
@@ -635,6 +665,22 @@ window.thunder-dialog {{
     background-color: {solid};
     font-size: {font_px}px;
     {fg_css}
+}}
+
+window.thunder-dialog entry,
+window.thunder-dialog spinbutton,
+window.thunder-dialog textview,
+window.thunder-dialog list,
+window.thunder-dialog listview,
+window.thunder-dialog columnview,
+window.thunder-window popover entry {{
+    background-color: {pill_bg};
+    background-image: none;
+}}
+
+window.thunder-dialog textview text,
+window.thunder-dialog columnview listview {{
+    background-color: transparent;
 }}
 
 window.thunder-dialog headerbar {{

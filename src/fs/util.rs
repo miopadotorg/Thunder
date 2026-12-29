@@ -537,10 +537,15 @@ pub fn set_mtime(f: &File, secs: i64) {
     }
 }
 
+/// Everything at and below `path`. No link is followed, not even `path` itself.
+pub fn walk(path: &Path) -> walkdir::WalkDir {
+    walkdir::WalkDir::new(path).follow_links(false).follow_root_links(false)
+}
+
 /// Total number of non-directory items and their size below `path`.
 pub fn measure(path: &Path, keep_going: &dyn Fn() -> bool) -> (usize, u64) {
     let (mut files, mut bytes) = (0usize, 0u64);
-    for e in walkdir::WalkDir::new(path).follow_links(false).into_iter().flatten() {
+    for e in walk(path).into_iter().flatten() {
         if !keep_going() {
             break;
         }

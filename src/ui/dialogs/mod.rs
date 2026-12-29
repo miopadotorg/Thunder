@@ -38,6 +38,8 @@ pub fn dialog_window(parent: Option<&Window>, title: &str, width: i32) -> (Windo
     root.set_margin_end(18);
     root.set_margin_top(18);
     root.set_margin_bottom(18);
+    // A window is never lower than its texts need when it is as narrow as possible.
+    root.set_width_request(width - 36);
     win.set_child(Some(&root));
     let keys = gtk4::EventControllerKey::new();
     let w = win.downgrade();
@@ -52,6 +54,17 @@ pub fn dialog_window(parent: Option<&Window>, title: &str, width: i32) -> (Windo
     });
     win.add_controller(keys);
     (win, root)
+}
+
+/// A search field that closes its dialog with Escape, which it would keep for itself otherwise.
+fn search_entry(hint: &str, dialog: &Window) -> SearchEntry {
+    let search = SearchEntry::builder().placeholder_text(hint).build();
+    search.connect_stop_search(glib::clone!(
+        #[weak]
+        dialog,
+        move |_| dialog.close()
+    ));
+    search
 }
 
 pub fn button_row() -> GtkBox {
@@ -246,7 +259,7 @@ pub async fn ask_name(parent: Option<&Window>, prompt: NamePrompt<'_>) -> Option
 pub fn open_shortcuts_dialog(ctx: &AppContext, parent: Option<&Window>) {
     let (win, root) = dialog_window(parent, "Keyboard Shortcuts", 560);
     win.set_default_height(640);
-    let search = SearchEntry::builder().placeholder_text("Search").build();
+    let search = search_entry("Search", &win);
     root.append(&search);
     let list = GtkBox::new(Orientation::Vertical, 6);
     list.set_margin_end(12);

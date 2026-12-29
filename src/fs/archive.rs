@@ -780,7 +780,7 @@ fn pack(sources: &[PathBuf], own: &Path, meter: &Meter, sink: &mut dyn Sink) -> 
             top = PathBuf::from(format!("{n}-{}", base.to_string_lossy()));
             n += 1;
         }
-        for e in walkdir::WalkDir::new(src).follow_links(false).sort_by_file_name() {
+        for e in crate::fs::util::walk(src).sort_by_file_name() {
             let e = e.map_err(|e| {
                 let path = e.path().unwrap_or(src).to_path_buf();
                 match e.into_io_error() {

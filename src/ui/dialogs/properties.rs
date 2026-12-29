@@ -41,7 +41,9 @@ impl Table {
             .xalign(0.0)
             .wrap(true)
             .wrap_mode(gtk4::pango::WrapMode::WordChar)
+            .natural_wrap_mode(gtk4::NaturalWrapMode::None)
             .max_width_chars(46)
+            .hexpand(true)
             .selectable(true)
             .build();
         // Otherwise, the first of them would get the focus and show its text as selected.
@@ -69,7 +71,6 @@ pub fn open_properties_dialog(ctx: &AppContext, parent: Option<&Window>, entries
     let title = if one { first.name.clone() } else { count_items(entries.len()) };
     let (win, root) = dialog_window(parent, &format!("Properties of {title}"), 460);
     win.set_modal(false);
-    win.set_resizable(false);
     let stop = Arc::new(AtomicBool::new(false));
     win.connect_destroy({
         let stop = stop.clone();
@@ -86,6 +87,8 @@ pub fn open_properties_dialog(ctx: &AppContext, parent: Option<&Window>, entries
         icon.set_icon_name(Some("edit-copy"));
     }
     let name = Label::builder().label(&title).xalign(0.0).wrap(true).max_width_chars(34).css_classes(["title-3"]).build();
+    name.set_natural_wrap_mode(gtk4::NaturalWrapMode::None);
+    name.set_hexpand(true);
     name.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
     head.append(&icon);
     head.append(&name);
@@ -207,7 +210,7 @@ fn count_contents(ctx: &AppContext, label: &Label, paths: Vec<PathBuf>, stop: Ar
     let task = {
         let sums = sums.clone();
         ctx.runtime.spawn_blocking(move || {
-            for item in paths.iter().flat_map(|p| walkdir::WalkDir::new(p).follow_links(false)).flatten() {
+            for item in paths.iter().flat_map(|p| crate::fs::util::walk(p)).flatten() {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }

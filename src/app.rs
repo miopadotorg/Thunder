@@ -102,9 +102,18 @@ impl App {
         all.iter().find(|w| active.as_ref() == Some(w.as_window())).or(all.last()).cloned()
     }
 
-    async fn handle(&self, request: Request) {
-        // Keeps the program alive until the window is there.
-        let _hold = self.app.hold();
+    fn handle(self: &Rc<Self>, request: Request) {
+        let me = self.clone();
+        // Keeps the program alive until the window is there. Taken right away, since the program
+        // ends as soon as nothing holds it.
+        let hold = self.app.hold();
+        glib::spawn_future_local(async move {
+            me.show_request(request).await;
+            drop(hold);
+        });
+    }
+
+    async fn show_request(&self, request: Request) {
         if request.targets.is_empty() {
             return match self.window_in_use().filter(|_| request.in_tab) {
                 Some(w) => {
@@ -172,8 +181,7 @@ impl App {
                     startup_id: Some(startup_id),
                     ..Default::default()
                 };
-                let me = me.clone();
-                glib::spawn_future_local(async move { me.handle(request).await });
+                me.handle(request);
                 invocation.return_value(None);
             })
             .build();
@@ -259,6 +267,8 @@ pub fn run() -> glib::ExitCode {
         let (cfg, problem) = AppConfig::load(&xdg);
         let session = SessionState::load_or_default(&xdg, &cfg);
         let runtime = RuntimeHub::new(cfg.thumbnail_config(&xdg), cfg.remote_timeout_ms);
+        // Lets the main thread start background work from anywhere, for as long as it runs.
+        std::mem::forget(Box::leak(Box::new(runtime.handle())).enter());
         let ctx = AppContext::new(runtime, xdg, cfg, session, problem.into_iter().collect());
         ctx.look.install();
         ctx.follow_jobs(app);
@@ -271,8 +281,8 @@ pub fn run() -> glib::ExitCode {
 
     let slot = state.clone();
     let start = move |request: Request| {
-        if let Some(me) = slot.get().cloned() {
-            glib::spawn_future_local(async move { me.handle(request).await });
+        if let Some(me) = slot.get() {
+            me.handle(request);
         }
     };
     let s = start.clone();

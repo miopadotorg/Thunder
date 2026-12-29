@@ -26,8 +26,7 @@ pub fn open_with_dialog(
     let (win, root) = dialog_window(parent, &format!("Open {what} With"), 460);
     win.set_default_height(520);
 
-    let search = gtk4::SearchEntry::new();
-    search.set_placeholder_text(Some("Search applications"));
+    let search = super::search_entry("Search applications", &win);
     root.append(&search);
 
     let list = gtk4::ListBox::new();
