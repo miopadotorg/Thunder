@@ -154,7 +154,7 @@ impl FolderColorStore {
     pub fn set_many(&self, paths: &[PathBuf], color_id: Option<&str>, runtime: &RuntimeHub) {
         self.assign(paths, color_id);
         let store = self.clone();
-        runtime.spawn_blocking(move || {
+        runtime.spawn_save(move || {
             let _ = store.save_sync();
         });
     }
@@ -197,7 +197,9 @@ impl FolderColorStore {
             map.extend(moved);
         }
         let store = self.clone();
-        runtime.spawn_blocking(move || store.save_sync());
+        runtime.spawn_save(move || {
+            let _ = store.save_sync();
+        });
     }
 }
 
