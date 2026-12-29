@@ -262,3 +262,30 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn natural_order_is_consistent() {
+        let names = [
+            "", "0", "00", "1", "01", "9", "10", "010", "a", "A", "a1", "A01", "a1b", "a01B", "a10", "a 2", "ä", "Ä", "İ", "i", "i\u{307}", "ß", "ss",
+            "file2.txt", "file10.txt", "File2.txt", ".x", ":", "/", "~", "99999999999999999999999", "日本", "K", "k", "K",
+        ];
+        for a in names {
+            for b in names {
+                assert_eq!(natural_cmp(a, b), natural_cmp(b, a).reverse(), "{a:?} {b:?}");
+                assert_eq!(natural_cmp(a, b) == Ordering::Equal, a == b, "{a:?} {b:?}");
+                for c in names {
+                    if natural_cmp(a, b).is_lt() && natural_cmp(b, c).is_lt() {
+                        assert!(natural_cmp(a, c).is_lt(), "{a:?} < {b:?} < {c:?}");
+                    }
+                }
+            }
+        }
+        assert!(natural_cmp("file2.txt", "file10.txt").is_lt());
+        assert!(natural_cmp("File2.txt", "file10.txt").is_lt());
+    }
+}

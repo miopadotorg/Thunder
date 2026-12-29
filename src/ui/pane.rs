@@ -34,8 +34,6 @@ use crate::ui::pathbar::{PathBar, PathBarAction};
 
 const LIST_SIZES: [i32; 7] = [16, 20, 24, 32, 40, 48, 64];
 const GRID_SIZES: [i32; 8] = [48, 64, 80, 96, 128, 160, 192, 256];
-/// Lists longer than this are sorted in steps, so that the window keeps responding.
-const SORT_AT_ONCE: u32 = 20_000;
 const MAX_HISTORY: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +63,15 @@ impl ViewMode {
 
 /// `None` sorts by name.
 pub type Sort = (Option<Column>, SortOrder);
+
+/// A tab on its way to another place in the bar. The type exists only in this program, so
+/// other programs don't accept it.
+#[derive(Clone, glib::Boxed)]
+#[boxed_type(name = "ThunderDraggedTab")]
+struct DraggedTab {
+    pane: usize,
+    tab: usize,
+}
 
 /// What a new pane starts with.
 #[derive(Clone)]
@@ -152,7 +159,6 @@ pub struct PaneInner {
     filter_text: Rc<RefCell<String>>,
     sorter: CustomSorter,
     sort: Rc<Cell<Sort>>,
-    sort_model: SortListModel,
     selection: MultiSelection,
     by_path: RefCell<HashMap<PathBuf, ThunderFileObject>>,
 
@@ -224,7 +230,7 @@ impl FilePane {
         });
         let filter_model = FilterListModel::new(Some(store.clone()), Some(filter.clone()));
         let sort_model = SortListModel::new(Some(filter_model), Some(sorter.clone()));
-        let selection = MultiSelection::new(Some(sort_model.clone()));
+        let selection = MultiSelection::new(Some(sort_model));
 
         let widget = GtkBox::new(Orientation::Vertical, 0);
         widget.add_css_class("thunder-pane");
@@ -342,7 +348,6 @@ impl FilePane {
             filter_text,
             sorter,
             sort,
-            sort_model,
             selection,
             by_path: RefCell::default(),
             tabs: RefCell::new(tabs),
@@ -776,20 +781,30 @@ fn in_header(w: &gtk4::Widget) -> bool {
     false
 }
 
-fn compare_objects(a: &ThunderFileObject, b: &ThunderFileObject, (column, order): Sort, folders_first: bool) -> Ordering {
+/// Compares two items the way they are listed.
+fn compare_items<'a>(
+    a: (&FileEntry, Option<&'a Origin>),
+    b: (&FileEntry, Option<&'a Origin>),
+    (column, order): Sort,
+    folders_first: bool,
+) -> Ordering {
     let by = match column {
         None | Some(Column::Permissions) => SortColumn::Name,
         Some(Column::Size) => SortColumn::Size,
         Some(Column::Type) => SortColumn::Kind,
         Some(Column::Modified) => SortColumn::Modified,
         Some(c @ (Column::Location | Column::Deleted)) => {
-            let text = |o: &ThunderFileObject| if c == Column::Location { o.origin().location } else { o.origin().deleted };
-            let ord = text(a).cmp(&text(b));
+            let text = |o: Option<&'a Origin>| o.map(|o| if c == Column::Location { o.location.as_str() } else { o.deleted.as_str() });
+            let ord = text(a.1).cmp(&text(b.1));
             let ord = if order == SortOrder::Descending { ord.reverse() } else { ord };
-            return ord.then_with(|| compare_objects(a, b, (None, SortOrder::Ascending), folders_first));
+            return ord.then_with(|| compare_items(a, b, (None, SortOrder::Ascending), folders_first));
         }
     };
-    a.with_entry(|x| b.with_entry(|y| compare_entries(x, y, by, order, folders_first)))
+    compare_entries(a.0, b.0, by, order, folders_first)
+}
+
+fn compare_objects(a: &ThunderFileObject, b: &ThunderFileObject, sort: Sort, folders_first: bool) -> Ordering {
+    a.with_item(|x, ox| b.with_item(|y, oy| compare_items((x, ox), (y, oy), sort, folders_first)))
 }
 
 // ---------------------------------------------------------------------------
@@ -878,7 +893,11 @@ impl FilePane {
                         // Showing the first few names early is good, but redrawing for each batch
                         // is not.
                         if !refresh && flushed.elapsed() > Duration::from_millis(100) {
-                            pane.add_items(std::mem::take(&mut waiting));
+                            let items = pane.sorted(std::mem::take(&mut waiting)).await;
+                            if !pane.is_current(generation) {
+                                return;
+                            }
+                            pane.add_items(items);
                             flushed = Instant::now();
                         }
                     }
@@ -896,6 +915,10 @@ impl FilePane {
                         break;
                     }
                 }
+            }
+            let waiting = pane.sorted(waiting).await;
+            if !pane.is_current(generation) {
+                return;
             }
             pane.add_items(waiting);
             pane.loading.set(false);
@@ -1077,6 +1100,19 @@ impl FilePane {
         moved
     }
 
+    /// Sorts many items in the background, so that the list only has to merge them.
+    async fn sorted(&self, mut items: Vec<Item>) -> Vec<Item> {
+        if items.len() < 1000 {
+            return items;
+        }
+        let (sort, folders_first) = (self.sort.get(), self.ctx.cfg.folders_first);
+        let sorting = self.ctx.blocking(move || {
+            items.sort_by(|a, b| compare_items((&a.0, a.1.as_ref()), (&b.0, b.1.as_ref()), sort, folders_first));
+            items
+        });
+        sorting.await.unwrap_or_default()
+    }
+
     fn add_items(&self, items: Vec<Item>) {
         let mut objects = Vec::with_capacity(items.len());
         {
@@ -1096,8 +1132,19 @@ impl FilePane {
             }
         }
         if !objects.is_empty() {
-            self.sort_model.set_incremental(self.store.n_items() as usize + objects.len() > SORT_AT_ONCE as usize);
+            // Items that arrive while a folder is read must not push its start out of view.
+            let at_start = self.loading.get() && self.store.n_items() > 0 && self.scroll.vadjustment().value() < 1.0;
+            let on_first = at_start && self.has_focus() && self.cursor() == Some(0);
             self.store.splice(self.store.n_items(), 0, &objects);
+            if at_start {
+                glib::idle_add_local_once(glib::clone!(
+                    #[weak(rename_to = pane)]
+                    self,
+                    move || if pane.selection.n_items() > 0 {
+                        pane.show_position(0, false, on_first);
+                    }
+                ));
+            }
             self.message.set_visible(false);
             if self.rest.is_focus() {
                 self.focus_files();
@@ -1622,22 +1669,30 @@ impl FilePane {
             ));
             pill.add_controller(click);
 
-            // Reordering: the number identifies the pane and the tab within this program.
-            let id = self.widget.as_ptr() as usize as i64;
+            let id = self.widget.as_ptr() as usize;
             let drag = DragSource::new();
             drag.set_actions(gdk::DragAction::MOVE);
-            drag.connect_prepare(move |_, _, _| Some(gdk::ContentProvider::for_value(&format!("{id}/{i}").to_value())));
+            drag.connect_prepare(glib::clone!(
+                #[weak]
+                pill,
+                #[upgrade_or_default]
+                move |d, x, y| {
+                    let picture = gtk4::WidgetPaintable::new(Some(&pill)).current_image();
+                    d.set_icon(Some(&picture), x as i32, y as i32);
+                    Some(gdk::ContentProvider::for_value(&DraggedTab { pane: id, tab: i }.to_value()))
+                }
+            ));
             pill.add_controller(drag);
-            let reorder = gtk4::DropTarget::new(glib::Type::STRING, gdk::DragAction::MOVE);
+            let reorder = gtk4::DropTarget::new(DraggedTab::static_type(), gdk::DragAction::MOVE);
             reorder.connect_drop(glib::clone!(
                 #[weak(rename_to = pane)]
                 self,
                 #[upgrade_or]
                 false,
                 move |_, value, _, _| {
-                    let text = value.get::<String>().unwrap_or_default();
-                    let from = text.split_once('/').filter(|(p, _)| *p == id.to_string()).and_then(|(_, i)| i.parse().ok());
-                    let Some(from) = from else { return false };
+                    let Some(from) = value.get::<DraggedTab>().ok().filter(|t| t.pane == id).map(|t| t.tab) else {
+                        return false;
+                    };
                     // The bar is rebuilt, which must not happen while its own event is handled.
                     glib::idle_add_local_once(move || pane.move_tab(from, i));
                     true

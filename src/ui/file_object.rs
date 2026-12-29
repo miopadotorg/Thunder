@@ -80,6 +80,11 @@ impl ThunderFileObject {
         f(self.imp().entry.borrow().as_ref().expect("ThunderFileObject always holds a FileEntry"))
     }
 
+    /// Like `with_entry`, with what else is known about the item.
+    pub fn with_item<R>(&self, f: impl FnOnce(&FileEntry, Option<&Origin>) -> R) -> R {
+        self.with_entry(|e| f(e, self.imp().origin.borrow().as_deref()))
+    }
+
     pub fn origin(&self) -> Origin {
         self.imp().origin.borrow().as_deref().cloned().unwrap_or_default()
     }

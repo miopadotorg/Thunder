@@ -694,7 +694,8 @@ window.thunder-dialog headerbar {{
 }}
 
 /* The default theme turns the text of buttons green. */
-window.thunder-window button:drop(active) {{
+window.thunder-window button:drop(active),
+.thunder-tab-pill:drop(active) {{
     color: inherit;
     border-color: {accent};
     box-shadow: inset 0 0 0 1px {accent};
