@@ -2,12 +2,12 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant};
 
 use walkdir::WalkDir;
 
-use crate::fs::mime::{guess_mime_fast, icon_name_for};
-use crate::fs::{FileEntry, FileKind};
+use crate::fs::scanner::{build_entry, is_hidden_name};
+use crate::fs::FileEntry;
 
 pub const SEARCH_BATCH_SIZE: usize = 64;
 
@@ -17,16 +17,22 @@ pub enum SearchEvent {
     Done { matched: usize, scanned: usize },
 }
 
+fn fold(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// Scores `candidate` against every word of `pattern`; all of them have to match, in any order.
+pub fn fuzzy_score(pattern: &str, candidate: &str) -> Option<i32> {
+    let cand: Vec<char> = candidate.chars().collect();
+    pattern.split_whitespace().map(|word| score_word(word, &cand)).sum()
+}
+
 /// Case-insensitive subsequence fuzzy scorer.
 /// Awards bonuses for prefix matches, word boundaries (`_`, `-`, `.`, `/`, space),
 /// camelCase transitions, and consecutive character runs.
-pub fn fuzzy_score(pattern: &str, candidate: &str) -> Option<i32> {
-    if pattern.is_empty() {
-        return Some(0);
-    }
-    let pat: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let cand_raw: Vec<char> = candidate.chars().collect();
-    let cand: Vec<char> = cand_raw.iter().map(|c| c.to_ascii_lowercase()).collect();
+fn score_word(word: &str, cand_raw: &[char]) -> Option<i32> {
+    let pat: Vec<char> = word.chars().map(fold).collect();
+    let cand: Vec<char> = cand_raw.iter().copied().map(fold).collect();
 
     let mut pi = 0usize;
     let mut score: i32 = 0;
@@ -44,7 +50,7 @@ pub fn fuzzy_score(pattern: &str, candidate: &str) -> Option<i32> {
                 let prev = cand_raw[ci - 1];
                 if matches!(prev, '_' | '-' | '.' | '/' | ' ') {
                     bonus += 14;
-                } else if prev.is_ascii_lowercase() && cand_raw[ci].is_ascii_uppercase() {
+                } else if prev.is_lowercase() && cand_raw[ci].is_uppercase() {
                     bonus += 10;
                 }
             }
@@ -85,25 +91,16 @@ pub async fn recursive_search_async(
         let mut batch = Vec::with_capacity(SEARCH_BATCH_SIZE);
         let mut matched = 0usize;
         let mut scanned = 0usize;
+        let mut last_sent = Instant::now();
 
         let walker = WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
             .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                if !show_hidden {
-                    let hidden = e
-                        .file_name()
-                        .to_str()
-                        .map(|n| n.starts_with('.'))
-                        .unwrap_or(false);
-                    if hidden {
-                        return false;
-                    }
-                }
-                true
+                // Kernel interfaces are endless and hold no files anyone looks for.
+                let kernel = |p: &std::path::Path| ["/proc", "/sys", "/dev"].iter().any(|k| p == std::path::Path::new(k));
+                e.depth() == 0
+                    || (show_hidden || !is_hidden_name(e.file_name(), &[])) && !kernel(e.path())
             });
 
         for item in walker {
@@ -117,61 +114,17 @@ pub async fn recursive_search_async(
                 continue;
             }
             scanned += 1;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if fuzzy_score(&query, &name).is_none() {
+            if fuzzy_score(&query, &entry.file_name().to_string_lossy()).is_none() {
                 continue;
             }
-
-            let meta = entry.metadata().ok();
-            let ft = entry.file_type();
-            let kind = if ft.is_dir() {
-                FileKind::Directory
-            } else if ft.is_symlink() {
-                if std::fs::metadata(entry.path()).is_ok() {
-                    FileKind::Symlink
-                } else {
-                    FileKind::BrokenSymlink
-                }
-            } else if ft.is_file() {
-                FileKind::Regular
-            } else {
-                FileKind::Other
-            };
-            let is_dir = kind == FileKind::Directory;
-            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let modified_ts = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::PermissionsExt;
-                meta.as_ref().map(|m| m.permissions().mode()).unwrap_or(0)
-            };
-            let is_hidden = name.starts_with('.');
-            let is_executable = !is_dir && (mode & 0o111 != 0);
-            let mime = guess_mime_fast(&name, kind).to_string();
-            let icon_name = icon_name_for(&mime, kind, is_executable).to_string();
-
-            batch.push(FileEntry {
-                name,
-                path: entry.path().to_path_buf(),
-                kind,
-                is_dir,
-                size_bytes,
-                modified_ts,
-                mode,
-                mime,
-                icon_name,
-                symlink_target: None,
-                is_hidden,
-                is_executable,
-            });
+            let meta = std::fs::symlink_metadata(entry.path()).ok();
+            let hidden = is_hidden_name(entry.file_name(), &[]);
+            batch.push(build_entry(entry.into_path(), meta, hidden, &mut 0));
             matched += 1;
 
-            if batch.len() >= SEARCH_BATCH_SIZE {
+            // The first matches should show up at once, even when they are rare.
+            if batch.len() >= SEARCH_BATCH_SIZE || last_sent.elapsed() > Duration::from_millis(150) {
+                last_sent = Instant::now();
                 let chunk = std::mem::replace(&mut batch, Vec::with_capacity(SEARCH_BATCH_SIZE));
                 if tx.send_blocking(SearchEvent::Batch(chunk)).is_err() {
                     return;

@@ -561,3 +561,8 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     check(unsafe { libc::statvfs(c.as_ptr(), &mut st) }).ok()?;
     Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
+
+/// The name of `path` for messages and titles.
+pub fn display_name(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}

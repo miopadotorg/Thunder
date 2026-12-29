@@ -15,15 +15,15 @@ folders_first = true
 
 # Thumbnailer sandboxing & throttling
 thumbnails_enabled = true
-thumbnail_max_file_bytes = 33554432  # 32 MiB
-thumbnail_max_dimension = 8192
+thumbnail_max_file_bytes = 134217728  # 128 MiB
+thumbnail_max_dimension = 20000
 thumbnail_max_workers = 2
 
 # Network / remote mount safety
 remote_timeout_ms = 2500
 
 # Embedded terminal drawer (F4)
-terminal_shell = "/bin/bash"
+terminal_shell = ""           # empty: your login shell ($SHELL)
 terminal_font_size = 11
 
 # Appearance & Frosted Glass

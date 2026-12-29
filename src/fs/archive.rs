@@ -13,7 +13,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::error::{Result, ThunderError};
-use crate::fs::mime::{guess_mime_fast, icon_name_for};
+use crate::fs::mime::{guess_mime, icon_name_for};
 use crate::fs::util::{exists, list_names, move_noreplace, set_mtime, temp_sibling, unique_path};
 use crate::fs::{local_tm, FileEntry, FileKind, UNKNOWN_TIME};
 
@@ -477,7 +477,7 @@ fn children_of(items: &[ArchiveItem], inner_dir: &str) -> Vec<FileEntry> {
         } else {
             FileKind::ArchiveEntry
         };
-        let mime = guess_mime_fast(name, kind).to_string();
+        let mime = guess_mime(name, kind, is_dir);
         let mode = item
             .mode
             .filter(|_| !below)
@@ -491,7 +491,7 @@ fn children_of(items: &[ArchiveItem], inner_dir: &str) -> Vec<FileEntry> {
             size_bytes: if is_dir { 0 } else { item.size_bytes },
             modified_ts: if below { UNKNOWN_TIME } else { item.modified_ts },
             mode,
-            icon_name: icon_name_for(&mime, kind, is_executable).to_string(),
+            icon_name: icon_name_for(&mime, kind, is_dir, is_executable),
             mime,
             symlink_target: None,
             is_hidden: name.starts_with('.'),

@@ -29,7 +29,9 @@ impl RuntimeHub {
 
         let rt = Builder::new_multi_thread()
             .worker_threads(io_workers)
-            .max_blocking_threads(io_workers * 2)
+            // File jobs, listings and stuck network mounts each hold a thread, so this must be
+            // well above the number of jobs that run at once. Idle threads go away by themselves.
+            .max_blocking_threads(128)
             .thread_name("thunder-io")
             .enable_all()
             .build()
@@ -39,6 +41,7 @@ impl RuntimeHub {
         let ops = Arc::new(FileOpsManager::new(handle.clone()));
         let thumbs = Arc::new(ThumbnailEngine::new(thumb_cfg));
         let mounts = Arc::new(MountMonitor::new(handle));
+        rt.spawn_blocking(crate::fs::thumbnail::load_thumbnailers);
 
         Self {
             rt: Arc::new(rt),

@@ -254,7 +254,7 @@ impl PreviewInspector {
         self.preview_box.append(&frame);
 
         self.title_lbl.set_text(&entry.name);
-        self.subtitle_lbl.set_text(entry.display_type());
+        self.subtitle_lbl.set_text(&entry.display_type());
 
         let size_str = if entry.is_dir {
             "—".to_string()

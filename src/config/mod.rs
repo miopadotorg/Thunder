@@ -111,11 +111,11 @@ impl Default for AppConfig {
             sort_order: "asc".into(),
             folders_first: true,
             thumbnails_enabled: true,
-            thumbnail_max_file_bytes: 33_554_432,
-            thumbnail_max_dimension: 8192,
+            thumbnail_max_file_bytes: 128 << 20,
+            thumbnail_max_dimension: 20_000,
             thumbnail_max_workers: 2,
             remote_timeout_ms: 2500,
-            terminal_shell: std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into()),
+            terminal_shell: String::new(),
             terminal_font_size: 11,
             window_opacity: 0.86,
             glass_theme: "tahoe".into(),
@@ -135,13 +135,35 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn load_or_default(paths: &XdgPaths) -> Self {
-        match std::fs::read_to_string(&paths.config_file) {
-            Ok(raw) => toml::from_str(&raw).unwrap_or_default(),
-            Err(_) => {
+        Self::load(paths).0
+    }
+
+    /// Reads the configuration. A file that cannot be used is left alone, and the second value
+    /// says what is wrong with it.
+    pub fn load(paths: &XdgPaths) -> (Self, Option<String>) {
+        let (mut cfg, problem) = match std::fs::read_to_string(&paths.config_file) {
+            Ok(raw) => match toml::from_str::<Self>(&raw) {
+                Ok(cfg) => (cfg, None),
+                Err(e) => (Self::default(), Some(format!("thunder.toml was ignored: {}", e.message()))),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let _ = atomic_write(&paths.config_file, DEFAULT_CONFIG_TOML.as_bytes());
-                Self::default()
+                (Self::default(), None)
             }
-        }
+            Err(e) => (Self::default(), Some(format!("thunder.toml was ignored: {e}"))),
+        };
+        cfg.icon_size_list = cfg.icon_size_list.clamp(16, 64);
+        cfg.icon_size_grid = cfg.icon_size_grid.clamp(48, 256);
+        cfg.terminal_font_size = cfg.terminal_font_size.clamp(6, 32);
+        (cfg, problem)
+    }
+
+    /// The shell for the terminal drawer: the configured one, or else the user's own.
+    pub fn shell(&self) -> String {
+        [self.terminal_shell.clone(), std::env::var("SHELL").unwrap_or_default()]
+            .into_iter()
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".into())
     }
 
     pub fn save(&self, paths: &XdgPaths) -> Result<()> {
@@ -260,17 +282,35 @@ impl Default for SessionState {
 
 impl SessionState {
     pub fn load_or_default(paths: &XdgPaths, cfg: &AppConfig) -> Self {
-        match std::fs::read_to_string(&paths.session_file) {
-            Ok(raw) => serde_json::from_str::<SessionState>(&raw).unwrap_or_else(|_| {
-                let mut s = Self::default();
-                s.apply_config_defaults(cfg);
-                s
-            }),
-            Err(_) => {
-                let mut s = Self::default();
-                s.apply_config_defaults(cfg);
-                s
+        let stored = std::fs::read_to_string(&paths.session_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SessionState>(&raw).ok());
+        let mut session = stored.unwrap_or_else(|| {
+            let mut s = Self::default();
+            s.apply_config_defaults(cfg);
+            s
+        });
+        session.sanitize();
+        session
+    }
+
+    /// Brings values from hand-edited or older files back into the range the window can use.
+    pub fn sanitize(&mut self) {
+        self.window_opacity = if self.window_opacity.is_finite() { self.window_opacity.clamp(0.45, 1.0) } else { 0.86 };
+        self.corner_radius = self.corner_radius.min(14);
+        self.font_size = self.font_size.clamp(11, 16);
+        self.sidebar_width = self.sidebar_width.clamp(160, 480);
+        self.window_width = self.window_width.clamp(480, 16_384);
+        self.window_height = self.window_height.clamp(320, 16_384);
+        for (tabs, active) in [
+            (&mut self.left_tabs, &mut self.left_active_tab),
+            (&mut self.right_tabs, &mut self.right_active_tab),
+        ] {
+            tabs.retain(|t| t.is_absolute());
+            if tabs.is_empty() {
+                tabs.push(dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
             }
+            *active = (*active).min(tabs.len() - 1);
         }
     }
 
@@ -297,25 +337,98 @@ impl SessionState {
         self.window_height = cfg.window_height;
     }
 
-    pub async fn save_async(&self, paths: &XdgPaths) -> Result<()> {
+    pub fn save(&self, paths: &XdgPaths) -> Result<()> {
         let raw =
             serde_json::to_string_pretty(self).map_err(|e| ThunderError::Config(e.to_string()))?;
-        let target = paths.session_file.clone();
-        tokio::task::spawn_blocking(move || atomic_write(&target, raw.as_bytes()))
+        atomic_write(&paths.session_file, raw.as_bytes())
+    }
+
+    pub async fn save_async(&self, paths: &XdgPaths) -> Result<()> {
+        let (this, paths) = (self.clone(), paths.clone());
+        tokio::task::spawn_blocking(move || this.save(&paths))
             .await
             .map_err(|e| ThunderError::Config(e.to_string()))?
     }
 }
 
-/// Atomic file write: write to sibling `.tmp` file, sync, then rename into place.
+/// Replaces a file so that a crash leaves either the old or the new content, never a part of it.
+/// Keeps the file's permissions, and writes through symlinks (as used to manage dotfiles).
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ThunderError::from_io(parent, e))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, data).map_err(|e| ThunderError::from_io(&tmp, e))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    let mode = std::fs::metadata(&target).map_or(0o600, |m| m.permissions().mode() & 0o777);
+    let mut name = target.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".tmp.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let tmp = target.with_file_name(name);
+
+    let write = || {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &target)
+    };
+    write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         ThunderError::from_io(path, e)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn atomic_write_keeps_links_and_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("dotfiles/thunder.toml");
+        let link = tmp.path().join("thunder.toml");
+        atomic_write(&real, b"one").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        atomic_write(&link, b"two").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&real).unwrap(), b"two");
+        assert_eq!(real.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+
+        std::thread::scope(|s| {
+            for i in 0..8u8 {
+                let real = &real;
+                s.spawn(move || atomic_write(real, &[b'0' + i; 5000]).unwrap());
+            }
+        });
+        let end = std::fs::read(&real).unwrap();
+        assert!(end.len() == 5000 && end.iter().all(|b| *b == end[0]));
+        assert_eq!(real.parent().unwrap().read_dir().unwrap().count(), 1, "no temporary files left");
+    }
+
+    #[test]
+    fn a_broken_config_is_reported_and_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut paths = XdgPaths::resolve();
+        paths.config_file = tmp.path().join("thunder.toml");
+        std::fs::write(&paths.config_file, "icon_size_list = [").unwrap();
+        let (cfg, problem) = AppConfig::load(&paths);
+        assert!(problem.is_some());
+        assert_eq!(cfg.icon_size_list, 24);
+        assert_eq!(std::fs::read_to_string(&paths.config_file).unwrap(), "icon_size_list = [");
+    }
+
+    #[test]
+    fn session_values_are_brought_into_range() {
+        let raw = r#"{"left_tabs":[],"left_active_tab":9,"right_tabs":["/a","rel"],"right_active_tab":4,
+                      "window_opacity":0.0,"font_size":400,"window_width":-5}"#;
+        let mut s: SessionState = serde_json::from_str(raw).unwrap();
+        s.sanitize();
+        assert_eq!((s.left_tabs.len(), s.left_active_tab), (1, 0));
+        assert_eq!((s.right_tabs.len(), s.right_active_tab), (1, 0));
+        assert!(s.window_opacity >= 0.45 && s.font_size == 16 && s.window_width >= 480);
+    }
 }

@@ -30,6 +30,7 @@ image = { version = "0.25", default-features = false, features = [
     "bmp",
     "ico",
 ] }
+png = "0.18"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 bzip2 = "0.6"
 lzma-rust2 = "0.27"

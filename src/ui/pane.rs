@@ -1322,7 +1322,7 @@ impl FilePane {
                     Box::new(move || {
                         if let Some(win) = p_ow.widget.root().and_downcast::<gtk4::Window>() {
                             let sig = p_ow.on_signal.clone();
-                            open_with_dialog(&win, ent_ow.clone(), p_ow.runtime.clone(), move |msg| {
+                            open_with_dialog(&win, vec![ent_ow.path.clone()], ent_ow.mime.clone(), move |msg| {
                                 sig(PaneSignal::Toast(msg));
                             });
                         }

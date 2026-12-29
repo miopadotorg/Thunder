@@ -1,6 +1,6 @@
 // src/ui/dialogs.rs — Bulk Renamer, Conflict Resolution, Jobs Popover, Custom Actions & Properties
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk4::gio;
@@ -14,6 +14,7 @@ use gtk4::{
 
 use crate::config::actions::{import_thunar_uca_xml, save_actions, CustomAction};
 use crate::config::XdgPaths;
+use crate::error::ThunderError;
 use crate::fs::mime::sniff_file_mime;
 use crate::fs::ops::{ConflictAction, ConflictDecision, ConflictRequest, JobProgress, JobStatus};
 use crate::fs::renamer::{
@@ -21,6 +22,44 @@ use crate::fs::renamer::{
 };
 use crate::fs::{format_bytes, format_mode, format_timestamp, FileEntry};
 use crate::runtime::RuntimeHub;
+
+/// An empty modal dialog that closes with Escape, and the box to fill.
+pub fn dialog_window(parent: &impl IsA<Window>, title: &str, width: i32) -> (Window, GtkBox) {
+    let win = Window::builder()
+        .title(title)
+        .transient_for(parent)
+        .modal(true)
+        .destroy_with_parent(true)
+        .default_width(width)
+        .build();
+    win.add_css_class("thunder-dialog");
+    let root = GtkBox::new(Orientation::Vertical, 10);
+    root.set_margin_start(16);
+    root.set_margin_end(16);
+    root.set_margin_top(16);
+    root.set_margin_bottom(16);
+    win.set_child(Some(&root));
+    let keys = gtk4::EventControllerKey::new();
+    let w = win.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key != gtk4::gdk::Key::Escape {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(w) = w.upgrade() {
+            w.close();
+        }
+        glib::Propagation::Stop
+    });
+    win.add_controller(keys);
+    (win, root)
+}
+
+pub fn button_row() -> GtkBox {
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    row.set_halign(Align::End);
+    row.set_margin_top(4);
+    row
+}
 
 // ---------------------------------------------------------------------------
 // Bulk Renamer Window (live virtualized diff preview)
@@ -627,7 +666,7 @@ pub fn open_properties_dialog(parent: &impl IsA<Window>, entry: FileEntry, runti
     let n = entry.name.clone();
     let k = entry.kind;
     runtime.spawn(async move {
-        let sniffed = sniff_file_mime(&p, &n, k).await;
+        let sniffed = sniff_file_mime(&p, &n, k, entry.is_dir).await;
         let media = tokio::task::spawn_blocking(move || read_media_metadata(&p))
             .await
             .unwrap_or_default();
@@ -928,240 +967,254 @@ pub fn open_shortcuts_dialog(parent: &impl IsA<Window>) {
 }
 
 // ---------------------------------------------------------------------------
-// Open With… Dialog (Freedesktop .desktop chooser + default mime setter)
+// Open With… Dialog (installed applications + default for the type)
 // ---------------------------------------------------------------------------
 
 pub fn open_with_dialog(
     parent: &impl IsA<Window>,
-    entry: FileEntry,
-    runtime: RuntimeHub,
+    files: Vec<PathBuf>,
+    mime: String,
     on_toast: impl Fn(String) + 'static,
 ) {
-    use crate::fs::desktop::{launch_desktop_app, list_desktop_apps, set_default_app_for_mime, DesktopApp};
+    use crate::fs::desktop;
 
-    let win = Window::builder()
-        .title(format!("Open With… — {}", entry.name))
-        .transient_for(parent)
-        .default_width(460)
-        .default_height(460)
-        .build();
+    let what = match files.as_slice() {
+        [one] => crate::fs::util::display_name(one),
+        many => format!("{} files", many.len()),
+    };
+    let (win, root) = dialog_window(parent, &format!("Open {what} With"), 460);
+    win.set_default_height(520);
 
-    let root = GtkBox::new(Orientation::Vertical, 8);
-    root.set_margin_start(14);
-    root.set_margin_end(14);
-    root.set_margin_top(14);
-    root.set_margin_bottom(14);
-
-    let search = Entry::new();
-    search.set_placeholder_text(Some("Filter applications…"));
+    let search = gtk4::SearchEntry::new();
+    search.set_placeholder_text(Some("Search applications"));
     root.append(&search);
 
-    let list_box = GtkBox::new(Orientation::Vertical, 3);
+    let list = gtk4::ListBox::new();
+    list.set_selection_mode(gtk4::SelectionMode::Browse);
+    list.add_css_class("boxed-list");
+    list.set_placeholder(Some(&Label::new(Some("No matching application"))));
     let scroll = ScrolledWindow::new();
     scroll.set_vexpand(true);
-    scroll.set_child(Some(&list_box));
+    scroll.set_child(Some(&list));
     root.append(&scroll);
 
-    let set_default_chk = CheckButton::with_label(&format!(
-        "Set as default application for {}",
-        entry.mime
+    let make_default = CheckButton::with_label(&format!(
+        "Always use it for “{}” files",
+        crate::fs::mime::type_description(&mime)
     ));
-    root.append(&set_default_chk);
+    root.append(&make_default);
 
-    let all_apps: Rc<RefCell<Vec<DesktopApp>>> = Rc::new(RefCell::new(Vec::new()));
-    let on_toast = Rc::new(on_toast);
+    let apps = Rc::new(desktop::list_desktop_apps_sync(Some(&mime)));
+    for app in apps.iter() {
+        let row = GtkBox::new(Orientation::Horizontal, 10);
+        row.set_margin_top(6);
+        row.set_margin_bottom(6);
+        row.set_margin_start(8);
+        let icon = app.icon.as_deref().and_then(|i| gtk4::gio::Icon::for_string(i).ok());
+        let image = match &icon {
+            Some(icon) => gtk4::Image::from_gicon(icon),
+            None => gtk4::Image::from_icon_name("application-x-executable"),
+        };
+        image.set_pixel_size(28);
+        row.append(&image);
+        row.append(&label_left(&app.name));
+        list.append(&row);
+    }
+    let count = |f: fn(&desktop::DesktopApp) -> bool| apps.iter().filter(|a| f(a)).count() as i32;
+    let (defaults, recommended) = (count(|a| a.is_default), count(|a| a.recommended));
+    list.set_header_func(move |row, _| {
+        let title = match row.index() {
+            0 if defaults > 0 => "Default",
+            i if i == defaults && recommended > defaults => "Recommended",
+            i if i == recommended => "Other applications",
+            _ => return row.set_header(None::<&gtk4::Widget>),
+        };
+        let l = label_left(title);
+        l.add_css_class("dim-label");
+        l.set_margin_top(8);
+        l.set_margin_bottom(2);
+        l.set_margin_start(8);
+        row.set_header(Some(&l));
+    });
+    {
+        let (apps, entry) = (apps.clone(), search.clone());
+        list.set_filter_func(move |row| {
+            let q = entry.text().to_lowercase();
+            apps.get(row.index() as usize).is_some_and(|a| a.name.to_lowercase().contains(&q))
+        });
+    }
 
-    let populate = {
-        let lb = list_box.clone();
-        let apps_rc = all_apps.clone();
-        let ent = entry.clone();
-        let rt = runtime.clone();
-        let chk = set_default_chk.clone();
-        let w = win.clone();
-        let toast = on_toast.clone();
-        Rc::new(move |filter: &str| {
-            while let Some(c) = lb.first_child() {
-                lb.remove(&c);
+    let launch = {
+        let (win, make_default, apps) = (win.clone(), make_default.clone(), apps.clone());
+        Rc::new(move |index: i32| {
+            let Some(app) = apps.get(index.max(0) as usize) else { return };
+            let ctx = WidgetExt::display(&win).app_launch_context();
+            let started = desktop::find_app(&app.desktop_id)
+                .ok_or_else(|| ThunderError::Op(format!("{} is no longer installed", app.name)))
+                .and_then(|info| desktop::launch(&info, &files, Some(ctx.upcast_ref())));
+            let result = match started {
+                Ok(()) if make_default.is_active() => desktop::set_default_app_for_mime(&app.desktop_id, &mime),
+                other => other,
+            };
+            if let Err(e) = result {
+                on_toast(e.to_string());
             }
-            let q = filter.to_ascii_lowercase();
-            for app in apps_rc.borrow().iter() {
-                if !q.is_empty() && !app.name.to_ascii_lowercase().contains(&q) {
-                    continue;
-                }
-                let btn = Button::new();
-                btn.set_has_frame(false);
-                let row = GtkBox::new(Orientation::Horizontal, 8);
-                let icon = gtk4::Image::from_icon_name(if app.icon.is_empty() {
-                    "application-x-executable"
-                } else {
-                    &app.icon
-                });
-                icon.set_pixel_size(24);
-                let lbl = Label::new(Some(&app.name));
-                lbl.set_xalign(0.0);
-                lbl.set_hexpand(true);
-                row.append(&icon);
-                row.append(&lbl);
-                btn.set_child(Some(&row));
-
-                let app_c = app.clone();
-                let ent_c = ent.clone();
-                let rt_c = rt.clone();
-                let chk_c = chk.clone();
-                let w_c = w.clone();
-                let toast_c = toast.clone();
-                btn.connect_clicked(move |_| {
-                    let make_def = chk_c.is_active();
-                    let a = app_c.clone();
-                    let e = ent_c.clone();
-                    let (tx, rx) = async_channel::bounded(1);
-                    rt_c.spawn(async move {
-                        let mut msg = format!("Opened with {}", a.name);
-                        if make_def {
-                            if let Err(err) = set_default_app_for_mime(&a.desktop_id, &e.mime).await {
-                                msg = format!("Default failed: {err}");
-                            }
-                        }
-                        if let Err(err) = launch_desktop_app(&a, &e.path).await {
-                            msg = format!("Launch failed: {err}");
-                        }
-                        let _ = tx.send(msg).await;
-                    });
-                    let tc = toast_c.clone();
-                    let wc = w_c.clone();
-                    glib::spawn_future_local(async move {
-                        if let Ok(msg) = rx.recv().await {
-                            tc(msg);
-                        }
-                        wc.close();
-                    });
-                });
-                lb.append(&btn);
-            }
+            win.close();
         })
     };
 
+    let buttons = button_row();
+    let cancel = Button::with_label("Cancel");
+    let open = Button::with_label("Open");
+    open.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&open);
+    root.append(&buttons);
+
+    let selected_index = {
+        let list = list.clone();
+        move || list.selected_row().filter(|r| r.is_child_visible()).map_or(-1, |r| r.index())
+    };
+    let sync_button = {
+        let (open, selected_index) = (open.clone(), selected_index.clone());
+        move || open.set_sensitive(selected_index() >= 0)
+    };
     {
-        let pop = populate.clone();
-        search.connect_changed(move |e| pop(&e.text()));
+        let sync = sync_button.clone();
+        list.connect_row_selected(move |_, _| sync());
     }
-
-    let (tx, rx) = async_channel::bounded(1);
-    let mime = entry.mime.clone();
-    runtime.spawn(async move {
-        let _ = tx.send(list_desktop_apps(Some(mime)).await).await;
-    });
-    glib::spawn_future_local(async move {
-        if let Ok(list) = rx.recv().await {
-            *all_apps.borrow_mut() = list;
-            populate("");
-        }
-    });
-
-    win.set_child(Some(&root));
+    {
+        let list = list.clone();
+        search.connect_search_changed(move |_| {
+            list.invalidate_filter();
+            let mut i = 0;
+            // Keep a visible row selected, so that Enter opens what is on screen.
+            while let Some(row) = list.row_at_index(i) {
+                if row.is_child_visible() {
+                    list.select_row(Some(&row));
+                    break;
+                }
+                i += 1;
+            }
+            sync_button();
+        });
+    }
+    {
+        let l = launch.clone();
+        list.connect_row_activated(move |_, row| l(row.index()));
+    }
+    {
+        let (l, sel) = (launch.clone(), selected_index.clone());
+        search.connect_activate(move |_| {
+            if sel() >= 0 {
+                l(sel());
+            }
+        });
+    }
+    open.connect_clicked(move |_| launch(selected_index()));
+    {
+        let w = win.clone();
+        cancel.connect_clicked(move |_| w.close());
+    }
+    list.select_row(list.row_at_index(0).as_ref());
     win.present();
+    search.grab_focus();
 }
 
 // ---------------------------------------------------------------------------
-// Connect to Server Dialog (GVfs: sftp://, smb://, nfs://, ftp://, mtp://)
+// Connect to Server Dialog (GVfs: sftp://, smb://, nfs://, ftp://, davs://)
 // ---------------------------------------------------------------------------
 
+/// Asks for a server address, connects to it (asking for a password when needed) and calls
+/// `on_mounted` with the folder where the server shows up.
 pub fn open_connect_server_dialog(
     parent: &impl IsA<Window>,
-    runtime: RuntimeHub,
-    on_mounted: impl Fn(Option<std::path::PathBuf>) + 'static,
-    on_toast: impl Fn(String) + 'static,
+    initial: &str,
+    on_mounted: impl Fn(PathBuf) + 'static,
 ) {
-    let win = Window::builder()
-        .title("Connect to Server")
-        .transient_for(parent)
-        .modal(true)
-        .default_width(440)
-        .resizable(false)
-        .build();
-
-    let root = GtkBox::new(Orientation::Vertical, 10);
-    root.set_margin_start(16);
-    root.set_margin_end(16);
-    root.set_margin_top(16);
-    root.set_margin_bottom(16);
-
-    let hint = label_left("Examples: sftp://user@host/path  •  smb://server/share  •  mtp://");
+    let (win, root) = dialog_window(parent, "Connect to Server", 460);
+    let hint = label_left("Examples: sftp://user@host/path  •  smb://server/share  •  davs://host/path");
     hint.add_css_class("dim-label");
     hint.set_wrap(true);
     root.append(&hint);
 
     let entry = Entry::new();
     entry.set_placeholder_text(Some("sftp://server/path"));
+    entry.set_text(initial);
     root.append(&entry);
 
     let status = label_left("");
-    status.add_css_class("dim-label");
+    status.set_wrap(true);
+    status.set_visible(false);
     root.append(&status);
 
-    let btns = GtkBox::new(Orientation::Horizontal, 8);
-    btns.set_halign(Align::End);
-    let cancel_btn = Button::with_label("Cancel");
-    let connect_btn = Button::with_label("Connect");
-    connect_btn.add_css_class("suggested-action");
-    btns.append(&cancel_btn);
-    btns.append(&connect_btn);
-    root.append(&btns);
+    let buttons = button_row();
+    let cancel = Button::with_label("Cancel");
+    let connect = Button::with_label("Connect");
+    connect.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&connect);
+    root.append(&buttons);
 
     let on_mounted = Rc::new(on_mounted);
-    let on_toast = Rc::new(on_toast);
-
-    let do_connect = {
-        let e = entry.clone();
-        let st = status.clone();
-        let rt = runtime.clone();
-        let w = win.clone();
-        let om = on_mounted.clone();
-        let ot = on_toast.clone();
-        move || {
-            let uri = e.text().trim().to_string();
-            if uri.is_empty() {
+    let start = {
+        let (win, entry, connect, status) = (win.clone(), entry.clone(), connect.clone(), status.clone());
+        Rc::new(move || {
+            let uri = entry.text().trim().to_string();
+            if uri.is_empty() || !connect.is_sensitive() {
                 return;
             }
-            st.set_text("Mounting via GVfs…");
-            let (tx, rx) = async_channel::bounded(1);
-            rt.spawn(async move {
-                let res = crate::fs::mounts::gio_mount_uri(&uri).await;
-                let _ = tx.send(res).await;
-            });
-            let st_ui = st.clone();
-            let w_ui = w.clone();
-            let om_ui = om.clone();
-            let ot_ui = ot.clone();
+            status.set_visible(true);
+            if !uri.contains("://") {
+                return status.set_text("The address must start with a protocol, such as sftp:// or smb://");
+            }
+            status.set_text("Connecting…");
+            connect.set_sensitive(false);
+            let (win, connect, status, on_mounted) = (win.clone(), connect.clone(), status.clone(), on_mounted.clone());
             glib::spawn_future_local(async move {
-                if let Ok(res) = rx.recv().await {
-                    match res {
-                        Ok(mp) => {
-                            ot_ui("Server mounted via GVfs".into());
-                            om_ui(mp);
-                            w_ui.close();
-                        }
-                        Err(err) => st_ui.set_text(&format!("Mount failed: {err}")),
+                match mount_uri(&win, &uri).await {
+                    // Cancelled while it was connecting.
+                    Ok(_) if !win.is_visible() => {}
+                    Ok(path) => {
+                        win.close();
+                        on_mounted(path);
+                    }
+                    Err(message) => {
+                        status.set_text(&message);
+                        connect.set_sensitive(true);
                     }
                 }
             });
-        }
+        })
     };
-
     {
-        let c = do_connect.clone();
-        entry.connect_activate(move |_| c());
+        let s = start.clone();
+        entry.connect_activate(move |_| s());
     }
-    {
-        let c = do_connect;
-        connect_btn.connect_clicked(move |_| c());
-    }
+    connect.connect_clicked(move |_| start());
     {
         let w = win.clone();
-        cancel_btn.connect_clicked(move |_| w.close());
+        cancel.connect_clicked(move |_| w.close());
     }
-
-    win.set_child(Some(&root));
     win.present();
     entry.grab_focus();
+}
+
+/// Mounts `uri` through GVfs and returns the local folder that shows it.
+pub async fn mount_uri(parent: &impl IsA<Window>, uri: &str) -> Result<PathBuf, String> {
+    use gtk4::gio;
+    let file = gio::File::for_uri(uri);
+    let ask = gtk4::MountOperation::new(Some(parent));
+    match file.mount_enclosing_volume_future(gio::MountMountFlags::NONE, Some(&ask)).await {
+        Ok(()) => {}
+        Err(e) if e.matches(gio::IOErrorEnum::AlreadyMounted) => {}
+        Err(e) if e.matches(gio::IOErrorEnum::NotSupported) => {
+            return Err("This kind of address needs GVfs. Install gvfs and gvfs-backends.".into());
+        }
+        Err(e) => return Err(e.message().to_string()),
+    }
+    // The file made before mounting may not know its local path yet.
+    gio::File::for_uri(uri)
+        .path()
+        .ok_or_else(|| "Connected, but the server is not available as a folder. Install gvfs-fuse.".into())
 }

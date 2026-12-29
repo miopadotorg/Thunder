@@ -26,21 +26,6 @@ pub enum FileKind {
 }
 
 impl FileKind {
-    pub fn is_dir(self) -> bool {
-        matches!(self, FileKind::Directory)
-    }
-
-    pub fn sort_rank(self) -> u8 {
-        match self {
-            FileKind::Directory => 0,
-            FileKind::Symlink => 1,
-            FileKind::Regular => 2,
-            FileKind::ArchiveEntry => 3,
-            FileKind::BrokenSymlink => 4,
-            FileKind::Other => 5,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             FileKind::Directory => "Folder",
@@ -83,21 +68,22 @@ impl FileEntry {
     }
 
     pub fn supports_thumbnail(&self) -> bool {
-        self.is_image() || self.is_video() || self.is_pdf()
+        self.kind != FileKind::ArchiveEntry
+            && !self.is_dir
+            && (self.is_image() || self.is_video() || self.is_pdf() || thumbnail::has_thumbnailer(&self.mime))
     }
 
     pub fn is_archive(&self) -> bool {
         !self.is_dir && archive::detect_archive_format(std::path::Path::new(&self.name)).is_some()
     }
 
-    pub fn display_type(&self) -> &str {
-        if self.kind == FileKind::BrokenSymlink {
-            return "Broken Link";
+    pub fn display_type(&self) -> std::sync::Arc<str> {
+        match (self.kind, self.is_dir) {
+            (FileKind::BrokenSymlink, _) => "Broken link".into(),
+            (FileKind::Symlink, true) => "Link to folder".into(),
+            (_, true) => "Folder".into(),
+            _ => mime::type_description(&self.mime),
         }
-        if self.is_dir {
-            return "Folder";
-        }
-        &self.mime
     }
 }
 
@@ -222,10 +208,10 @@ pub fn compare_entries(
             .modified_ts
             .cmp(&b.modified_ts)
             .then_with(|| natural_cmp(&a.name, &b.name)),
-        SortColumn::Kind => a
-            .mime
-            .cmp(&b.mime)
-            .then_with(|| a.kind.sort_rank().cmp(&b.kind.sort_rank()))
+        // Compares what the column shows; descriptions are only looked up when the types differ.
+        SortColumn::Kind => (a.mime != b.mime || a.kind != b.kind)
+            .then(|| natural_cmp(&a.display_type(), &b.display_type()))
+            .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| natural_cmp(&a.name, &b.name)),
     };
 

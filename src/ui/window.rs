@@ -1244,18 +1244,10 @@ impl ThunderWindow {
 
     fn open_connect_server(&self) {
         let tw = self.clone();
-        let tw2 = self.clone();
-        open_connect_server_dialog(
-            &self.window,
-            self.runtime.clone(),
-            move |mp| {
-                tw.sidebar.refresh_mounts();
-                if let Some(path) = mp {
-                    tw.active_pane().navigate_to(path, true);
-                }
-            },
-            move |msg| tw2.set_toast(&msg),
-        );
+        open_connect_server_dialog(&self.window, "", move |path| {
+            tw.sidebar.refresh_mounts();
+            tw.active_pane().navigate_to(path, true);
+        });
     }
 
     fn trigger_undo(&self) {

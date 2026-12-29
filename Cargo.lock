@@ -1357,6 +1357,7 @@ dependencies = [
  "lzma-rust2",
  "parking_lot",
  "percent-encoding",
+ "png",
  "quick-xml",
  "regex",
  "serde",
