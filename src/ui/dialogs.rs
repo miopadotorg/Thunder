@@ -330,7 +330,7 @@ pub fn open_conflict_dialog(parent: &impl IsA<Window>, req: ConflictRequest) {
 
     let msg = Label::new(Some(&format!(
         "A destination {} already exists:\n\nSource: {}\nTarget: {}",
-        if req.is_dir { "folder" } else { "file" },
+        if req.src_info.is_dir { "folder" } else { "file" },
         req.src.display(),
         req.dst.display()
     )));
@@ -341,11 +341,11 @@ pub fn open_conflict_dialog(parent: &impl IsA<Window>, req: ConflictRequest) {
     let apply_all = CheckButton::with_label("Apply decision to all remaining conflicts");
     box_v.append(&apply_all);
 
-    let responder = Rc::new(RefCell::new(Some(req.responder)));
+    let Some(responder) = req.responder.claim() else { return };
     let btns = GtkBox::new(Orientation::Horizontal, 8);
     btns.set_halign(Align::End);
 
-    let actions = if req.is_dir {
+    let actions = if req.src_info.is_dir {
         vec![
             ("Skip", ConflictAction::Skip),
             ("Rename", ConflictAction::Rename),
@@ -368,12 +368,10 @@ pub fn open_conflict_dialog(parent: &impl IsA<Window>, req: ConflictRequest) {
         let all_c = apply_all.clone();
         let w = win.clone();
         b.connect_clicked(move |_| {
-            if let Some(tx) = resp_c.borrow_mut().take() {
-                let _ = tx.send(ConflictDecision {
-                    action: act,
-                    apply_to_all: all_c.is_active(),
-                });
-            }
+            resp_c.send(ConflictDecision {
+                action: act,
+                apply_to_all: all_c.is_active(),
+            });
             w.close();
         });
         btns.append(&b);

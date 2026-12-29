@@ -21,7 +21,7 @@ use gtk4::{
 use crate::config::actions::{spawn_action, CustomAction};
 use crate::config::folder_colors::{FolderColorStore, FOLDER_SWATCHES};
 use crate::config::XdgPaths;
-use crate::fs::archive::{detect_archive_format, extract_archive, list_archive_dir};
+use crate::fs::archive::{detect_archive_format, list_archive_dir};
 use crate::fs::ops::FileOpKind;
 use crate::fs::scanner::{query_disk_usage, scan_directory_batched, ScanEvent};
 use crate::fs::search::{fuzzy_score, recursive_search_async, SearchEvent};
@@ -905,23 +905,8 @@ impl FilePane {
         let arch = self.tabs.borrow()[self.active_tab.get()].archive_root.clone();
         let Some(arch_path) = arch else { return };
         let dest = self.current_dir();
-        let (tx, rx) = async_channel::bounded(1);
-        self.runtime.spawn(async move {
-            let _ = tx.send(extract_archive(arch_path, dest).await).await;
-        });
-        let sig = self.on_signal.clone();
-        let pane = self.clone();
-        glib::spawn_future_local(async move {
-            if let Ok(res) = rx.recv().await {
-                match res {
-                    Ok(n) => {
-                        sig(PaneSignal::Toast(format!("Extracted {n} item(s)")));
-                        pane.exit_archive();
-                    }
-                    Err(e) => sig(PaneSignal::Toast(format!("Extract failed: {e}"))),
-                }
-            }
-        });
+        self.runtime.ops.submit(FileOpKind::Extract { archives: vec![arch_path], dest_dir: dest });
+        self.exit_archive();
     }
 
     pub fn refresh_icons(&self) {
@@ -989,7 +974,7 @@ impl FilePane {
 
             let (tx, rx) = async_channel::bounded(1);
             self.runtime.spawn(async move {
-                let _ = tx.send(list_archive_dir(archive_path, arch_inner).await).await;
+                let _ = tx.send(list_archive_dir(archive_path, arch_inner, || true).await).await;
             });
             let store = self.store.clone();
             let sig = self.on_signal.clone();

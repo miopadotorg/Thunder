@@ -1,10 +1,17 @@
-// src/fs/history.rs — Reversible Undo/Redo stack for file operations (Ctrl+Z / Ctrl+Shift+Z)
-use std::path::PathBuf;
+// src/fs/history.rs — Reversible undo/redo stack for file operations (Ctrl+Z / Ctrl+Shift+Z).
+// An entry only leaves its stack once it has been applied. Undo never replaces a file that has
+// taken an old name, and never deletes a copy that was changed after it was made.
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 
-use crate::error::Result;
-use crate::fs::trash::{move_to_trash, restore_from_trash};
+use crate::error::{Result, ThunderError};
+use crate::fs::renamer::rename_pairs;
+use crate::fs::trash::{move_to_trash_sync, restore_sync};
+use crate::fs::util::{copy_tree, exists, move_merge, remove_tree, rename_entry};
 
 #[derive(Debug, Clone)]
 pub enum UndoEntry {
@@ -29,9 +36,20 @@ pub enum UndoEntry {
         pairs: Vec<(PathBuf, PathBuf)>,
     },
     Copy {
-        /// Created destination paths (deleted on Undo)
-        created: Vec<PathBuf>,
+        /// `(source, created_copy)` pairs, listing only paths that did not exist before
+        pairs: Vec<(PathBuf, PathBuf)>,
     },
+    Link {
+        /// `(link_target, link_path)` pairs
+        links: Vec<(PathBuf, PathBuf)>,
+    },
+    /// Files produced from other data (new file, archive, extraction). Undo removes them.
+    Create {
+        label: &'static str,
+        paths: Vec<PathBuf>,
+    },
+    /// One user action that needs several entries; undone last to first.
+    Group(Vec<UndoEntry>),
 }
 
 impl UndoEntry {
@@ -43,16 +61,72 @@ impl UndoEntry {
             UndoEntry::Trash { .. } => "Move to Trash",
             UndoEntry::Move { .. } => "Move",
             UndoEntry::Copy { .. } => "Copy",
+            UndoEntry::Link { .. } => "Create Link",
+            UndoEntry::Create { label, .. } => label,
+            UndoEntry::Group(v) => v.first().map(UndoEntry::label).unwrap_or("Nothing"),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            UndoEntry::BulkRename { pairs }
+            | UndoEntry::Move { pairs }
+            | UndoEntry::Copy { pairs } => pairs.is_empty(),
+            UndoEntry::Trash { items, .. } => items.is_empty(),
+            UndoEntry::Link { links } => links.is_empty(),
+            UndoEntry::Create { paths, .. } => paths.is_empty(),
+            UndoEntry::Group(v) => v.iter().all(UndoEntry::is_empty),
+            UndoEntry::Rename { .. } | UndoEntry::Mkdir { .. } => false,
+        }
+    }
+
+    fn touched(&self, out: &mut Vec<PathBuf>) {
+        let mut add = |p: &Path| out.extend(p.parent().map(Path::to_path_buf));
+        match self {
+            UndoEntry::Rename { from, to } => {
+                add(from);
+                add(to);
+            }
+            UndoEntry::BulkRename { pairs }
+            | UndoEntry::Move { pairs }
+            | UndoEntry::Copy { pairs } => pairs.iter().for_each(|(a, b)| {
+                add(a);
+                add(b);
+            }),
+            UndoEntry::Mkdir { path } => add(path),
+            UndoEntry::Trash { items, .. } => items.iter().for_each(|(p, _)| add(p)),
+            UndoEntry::Link { links } => links.iter().for_each(|(_, l)| add(l)),
+            UndoEntry::Create { paths, .. } => paths.iter().for_each(|p| add(p)),
+            UndoEntry::Group(v) => v.iter().for_each(|e| e.touched(out)),
         }
     }
 }
 
 const MAX_HISTORY: usize = 64;
 
+#[derive(Clone)]
+struct Recorded {
+    entry: UndoEntry,
+    /// When the operation finished; later changes to its results must not be thrown away.
+    at: (i64, i64),
+}
+
+fn now() -> (i64, i64) {
+    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    (d.as_secs() as i64, d.subsec_nanos() as i64)
+}
+
+#[derive(Default)]
+struct Stacks {
+    undo: Mutex<Vec<Recorded>>,
+    redo: Mutex<Vec<Recorded>>,
+    /// Held while an entry is applied so two quick Ctrl+Z presses run one after the other.
+    busy: Mutex<()>,
+}
+
 #[derive(Default)]
 pub struct UndoHistory {
-    undo_stack: Mutex<Vec<UndoEntry>>,
-    redo_stack: Mutex<Vec<UndoEntry>>,
+    inner: Arc<Stacks>,
 }
 
 impl UndoHistory {
@@ -61,219 +135,282 @@ impl UndoHistory {
     }
 
     pub fn push(&self, entry: UndoEntry) {
-        let mut undo = self.undo_stack.lock();
-        undo.push(entry);
+        if entry.is_empty() {
+            return;
+        }
+        let mut undo = self.inner.undo.lock();
+        undo.push(Recorded { entry, at: now() });
         if undo.len() > MAX_HISTORY {
             undo.remove(0);
         }
-        self.redo_stack.lock().clear();
+        self.inner.redo.lock().clear();
+    }
+
+    /// Joins the entries of one operation, dropping empty ones.
+    pub fn push_all(&self, mut entries: Vec<UndoEntry>) {
+        entries.retain(|e| !e.is_empty());
+        match entries.len() {
+            0 => {}
+            1 => self.push(entries.remove(0)),
+            _ => self.push(UndoEntry::Group(entries)),
+        }
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo_stack.lock().is_empty()
+        !self.inner.undo.lock().is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo_stack.lock().is_empty()
+        !self.inner.redo.lock().is_empty()
     }
 
     pub fn peek_undo_label(&self) -> Option<&'static str> {
-        self.undo_stack.lock().last().map(UndoEntry::label)
+        self.inner.undo.lock().last().map(|r| r.entry.label())
     }
 
     pub fn peek_redo_label(&self) -> Option<&'static str> {
-        self.redo_stack.lock().last().map(UndoEntry::label)
+        self.inner.redo.lock().last().map(|r| r.entry.label())
     }
 
-    /// Reverses the most recent operation and moves its inverse onto the redo stack.
+    /// Reverses the most recent operation. Returns its label and the folders it touched.
     pub async fn undo(&self) -> Result<Option<(&'static str, Vec<PathBuf>)>> {
-        let entry = self.undo_stack.lock().pop();
-        let Some(entry) = entry else {
-            return Ok(None);
-        };
-        let label = entry.label();
-        let mut dirty = Vec::new();
-
-        match entry {
-            UndoEntry::Rename { from, to } => {
-                tokio::fs::rename(&to, &from)
-                    .await
-                    .map_err(|e| crate::error::ThunderError::from_io(&to, e))?;
-                if let Some(p) = from.parent() {
-                    dirty.push(p.to_path_buf());
-                }
-                self.redo_stack.lock().push(UndoEntry::Rename { from, to });
-            }
-            UndoEntry::BulkRename { pairs } => {
-                let mut reversed: Vec<(PathBuf, PathBuf)> =
-                    pairs.iter().map(|(o, n)| (n.clone(), o.clone())).collect();
-                reversed.reverse();
-                // Two-phase temp rename to stay cyclic-safe
-                let pid = std::process::id();
-                let mut staged = Vec::with_capacity(reversed.len());
-                for (i, (src, dst)) in reversed.iter().enumerate() {
-                    let parent = src.parent().unwrap_or_else(|| std::path::Path::new("/"));
-                    let tmp = parent.join(format!(".thunder-undo-{pid}-{i}.tmp"));
-                    tokio::fs::rename(src, &tmp)
-                        .await
-                        .map_err(|e| crate::error::ThunderError::from_io(src, e))?;
-                    staged.push((tmp, dst.clone()));
-                }
-                for (tmp, dst) in staged {
-                    tokio::fs::rename(&tmp, &dst)
-                        .await
-                        .map_err(|e| crate::error::ThunderError::from_io(&dst, e))?;
-                    if let Some(p) = dst.parent() {
-                        dirty.push(p.to_path_buf());
-                    }
-                }
-                self.redo_stack.lock().push(UndoEntry::BulkRename { pairs });
-            }
-            UndoEntry::Mkdir { path } => {
-                tokio::fs::remove_dir(&path)
-                    .await
-                    .map_err(|e| crate::error::ThunderError::from_io(&path, e))?;
-                if let Some(p) = path.parent() {
-                    dirty.push(p.to_path_buf());
-                }
-                self.redo_stack.lock().push(UndoEntry::Mkdir { path });
-            }
-            UndoEntry::Trash { items, trash_root } => {
-                let mut restored_paths = Vec::new();
-                for (orig, tname) in &items {
-                    if let Ok(r) = restore_from_trash(&trash_root, tname).await {
-                        if let Some(p) = r.parent() {
-                            dirty.push(p.to_path_buf());
-                        }
-                        restored_paths.push((orig.clone(), tname.clone()));
-                    }
-                }
-                self.redo_stack.lock().push(UndoEntry::Trash {
-                    items: restored_paths,
-                    trash_root,
-                });
-            }
-            UndoEntry::Move { pairs } => {
-                for (orig, moved) in pairs.iter().rev() {
-                    tokio::fs::rename(moved, orig)
-                        .await
-                        .map_err(|e| crate::error::ThunderError::from_io(moved, e))?;
-                    if let Some(p) = orig.parent() {
-                        dirty.push(p.to_path_buf());
-                    }
-                    if let Some(p) = moved.parent() {
-                        dirty.push(p.to_path_buf());
-                    }
-                }
-                self.redo_stack.lock().push(UndoEntry::Move { pairs });
-            }
-            UndoEntry::Copy { created } => {
-                for p in &created {
-                    let meta = tokio::fs::symlink_metadata(p).await;
-                    if let Ok(m) = meta {
-                        if m.is_dir() && !m.file_type().is_symlink() {
-                            let _ = tokio::fs::remove_dir_all(p).await;
-                        } else {
-                            let _ = tokio::fs::remove_file(p).await;
-                        }
-                        if let Some(par) = p.parent() {
-                            dirty.push(par.to_path_buf());
-                        }
-                    }
-                }
-                // Copy undo cannot recreate deleted bytes cleanly without keeping a snapshot,
-                // so we intentionally do not push Copy back onto the redo stack.
-            }
-        }
-
-        dirty.sort();
-        dirty.dedup();
-        Ok(Some((label, dirty)))
+        self.step(true).await
     }
 
     /// Re-applies the most recently undone operation.
     pub async fn redo(&self) -> Result<Option<(&'static str, Vec<PathBuf>)>> {
-        let entry = self.redo_stack.lock().pop();
-        let Some(entry) = entry else {
-            return Ok(None);
-        };
-        let label = entry.label();
-        let mut dirty = Vec::new();
-
-        match entry {
-            UndoEntry::Rename { from, to } => {
-                tokio::fs::rename(&from, &to)
-                    .await
-                    .map_err(|e| crate::error::ThunderError::from_io(&from, e))?;
-                if let Some(p) = to.parent() {
-                    dirty.push(p.to_path_buf());
-                }
-                self.undo_stack.lock().push(UndoEntry::Rename { from, to });
-            }
-            UndoEntry::BulkRename { pairs } => {
-                let pid = std::process::id();
-                let mut staged = Vec::with_capacity(pairs.len());
-                for (i, (orig, newp)) in pairs.iter().enumerate() {
-                    let parent = orig.parent().unwrap_or_else(|| std::path::Path::new("/"));
-                    let tmp = parent.join(format!(".thunder-redo-{pid}-{i}.tmp"));
-                    tokio::fs::rename(orig, &tmp)
-                        .await
-                        .map_err(|e| crate::error::ThunderError::from_io(orig, e))?;
-                    staged.push((tmp, newp.clone()));
-                }
-                for (tmp, newp) in staged {
-                    tokio::fs::rename(&tmp, &newp)
-                        .await
-                        .map_err(|e| crate::error::ThunderError::from_io(&newp, e))?;
-                    if let Some(p) = newp.parent() {
-                        dirty.push(p.to_path_buf());
-                    }
-                }
-                self.undo_stack.lock().push(UndoEntry::BulkRename { pairs });
-            }
-            UndoEntry::Mkdir { path } => {
-                tokio::fs::create_dir_all(&path)
-                    .await
-                    .map_err(|e| crate::error::ThunderError::from_io(&path, e))?;
-                if let Some(p) = path.parent() {
-                    dirty.push(p.to_path_buf());
-                }
-                self.undo_stack.lock().push(UndoEntry::Mkdir { path });
-            }
-            UndoEntry::Trash { items, trash_root } => {
-                let mut retrased = Vec::new();
-                for (orig, _) in &items {
-                    if let Ok(item) = move_to_trash(orig, &trash_root).await {
-                        if let Some(p) = orig.parent() {
-                            dirty.push(p.to_path_buf());
-                        }
-                        retrased.push((orig.clone(), item.trash_name));
-                    }
-                }
-                self.undo_stack.lock().push(UndoEntry::Trash {
-                    items: retrased,
-                    trash_root,
-                });
-            }
-            UndoEntry::Move { pairs } => {
-                for (orig, moved) in &pairs {
-                    tokio::fs::rename(orig, moved)
-                        .await
-                        .map_err(|e| crate::error::ThunderError::from_io(orig, e))?;
-                    if let Some(p) = orig.parent() {
-                        dirty.push(p.to_path_buf());
-                    }
-                    if let Some(p) = moved.parent() {
-                        dirty.push(p.to_path_buf());
-                    }
-                }
-                self.undo_stack.lock().push(UndoEntry::Move { pairs });
-            }
-            UndoEntry::Copy { .. } => {}
-        }
-
-        dirty.sort();
-        dirty.dedup();
-        Ok(Some((label, dirty)))
+        self.step(false).await
     }
+
+    async fn step(&self, undoing: bool) -> Result<Option<(&'static str, Vec<PathBuf>)>> {
+        let st = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let _busy = st.busy.lock();
+            let (source, target) = if undoing { (&st.undo, &st.redo) } else { (&st.redo, &st.undo) };
+            let Some(rec) = source.lock().pop() else {
+                return Ok(None);
+            };
+            let label = rec.entry.label();
+            let mut dirty = Vec::new();
+            rec.entry.touched(&mut dirty);
+            dirty.sort();
+            dirty.dedup();
+
+            let at = rec.at;
+            let applied = if undoing { revert(rec.entry, at) } else { reapply(rec.entry) };
+            if let Some(entry) = applied.done.filter(|e| !e.is_empty()) {
+                target.lock().push(Recorded { entry, at: now() });
+            }
+            if let Some(entry) = applied.left.filter(|e| !e.is_empty()) {
+                source.lock().push(Recorded { entry, at });
+            }
+            match applied.error {
+                Some(e) => Err(e),
+                None => Ok(Some((label, dirty))),
+            }
+        })
+        .await
+        .map_err(|e| ThunderError::Op(e.to_string()))?
+    }
+}
+
+/// What an undo/redo step managed to do: the part to put on the opposite stack, the part that is
+/// still pending because of an error, and that error.
+struct Applied {
+    done: Option<UndoEntry>,
+    left: Option<UndoEntry>,
+    error: Option<ThunderError>,
+}
+
+impl Applied {
+    fn whole(entry: UndoEntry, res: Result<()>) -> Self {
+        match res {
+            Ok(()) => Self { done: Some(entry), left: None, error: None },
+            Err(e) => Self { done: None, left: Some(entry), error: Some(e) },
+        }
+    }
+
+    fn split(done: UndoEntry, left: UndoEntry, error: Option<ThunderError>) -> Self {
+        Self { done: Some(done), left: Some(left), error }
+    }
+}
+
+/// Applies `f` to every item and sorts them into finished and failed ones.
+fn each<T: Clone>(
+    items: Vec<T>,
+    mut f: impl FnMut(&T) -> Result<T>,
+) -> (Vec<T>, Vec<T>, Option<ThunderError>) {
+    let (mut done, mut left, mut err) = (Vec::new(), Vec::new(), None);
+    for it in items {
+        match f(&it) {
+            Ok(n) => done.push(n),
+            Err(e) => {
+                left.push(it);
+                err = err.or(Some(e));
+            }
+        }
+    }
+    (done, left, err)
+}
+
+fn revert(entry: UndoEntry, at: (i64, i64)) -> Applied {
+    match entry {
+        UndoEntry::Rename { ref from, ref to } => {
+            let r = rename_entry(to, from);
+            Applied::whole(entry, r)
+        }
+        UndoEntry::BulkRename { ref pairs } => {
+            let back: Vec<_> = pairs.iter().map(|(o, n)| (n.clone(), o.clone())).collect();
+            let r = rename_pairs(&back);
+            Applied::whole(entry, r)
+        }
+        UndoEntry::Mkdir { ref path } => {
+            let r = std::fs::remove_dir(path).map_err(|e| match e.raw_os_error() {
+                Some(libc::ENOTEMPTY | libc::EEXIST) => ThunderError::Op(format!(
+                    "{} is no longer empty and was kept",
+                    path.display()
+                )),
+                _ => ThunderError::from_io(path, e),
+            });
+            Applied::whole(entry, r)
+        }
+        UndoEntry::Trash { items, trash_root } => {
+            let (done, left, err) = each(items, |(orig, name)| {
+                restore_sync(&trash_root, name.as_ref()).map(|_| (orig.clone(), name.clone()))
+            });
+            Applied::split(
+                UndoEntry::Trash { items: done, trash_root: trash_root.clone() },
+                UndoEntry::Trash { items: left, trash_root },
+                err,
+            )
+        }
+        UndoEntry::Move { mut pairs } => {
+            pairs.reverse();
+            let (mut done, mut left, err) = each(pairs, |(orig, moved)| {
+                if let Some(p) = orig.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| ThunderError::from_io(p, e))?;
+                }
+                move_merge(moved, orig).map(|()| (orig.clone(), moved.clone()))
+            });
+            done.reverse();
+            left.reverse();
+            Applied::split(UndoEntry::Move { pairs: done }, UndoEntry::Move { pairs: left }, err)
+        }
+        UndoEntry::Copy { mut pairs } => {
+            pairs.reverse();
+            let (mut done, mut left, err) =
+                each(pairs, |(src, copy)| remove_created(copy, at).map(|()| (src.clone(), copy.clone())));
+            done.reverse();
+            left.reverse();
+            Applied::split(UndoEntry::Copy { pairs: done }, UndoEntry::Copy { pairs: left }, err)
+        }
+        UndoEntry::Link { links } => {
+            let (done, left, err) = each(links, |(target, link)| {
+                match std::fs::read_link(link) {
+                    Ok(t) if t == *target => {
+                        std::fs::remove_file(link).map_err(|e| ThunderError::from_io(link, e))?
+                    }
+                    Ok(_) => return Err(changed(link)),
+                    Err(e) => return Err(ThunderError::from_io(link, e)),
+                }
+                Ok((target.clone(), link.clone()))
+            });
+            Applied::split(UndoEntry::Link { links: done }, UndoEntry::Link { links: left }, err)
+        }
+        UndoEntry::Create { label, paths } => {
+            let (_, left, error) = each(paths, |p| remove_created(p, at).map(|()| p.clone()));
+            // The data came from somewhere else, so there is nothing to redo from.
+            Applied { done: None, left: Some(UndoEntry::Create { label, paths: left }), error }
+        }
+        UndoEntry::Group(mut v) => {
+            v.reverse();
+            let mut a = group(v, |e| revert(e, at));
+            for part in [&mut a.done, &mut a.left].into_iter().flatten() {
+                if let UndoEntry::Group(v) = part {
+                    v.reverse();
+                }
+            }
+            a
+        }
+    }
+}
+
+fn reapply(entry: UndoEntry) -> Applied {
+    match entry {
+        UndoEntry::Rename { ref from, ref to } => {
+            let r = rename_entry(from, to);
+            Applied::whole(entry, r)
+        }
+        UndoEntry::BulkRename { ref pairs } => {
+            let r = rename_pairs(pairs);
+            Applied::whole(entry, r)
+        }
+        UndoEntry::Mkdir { ref path } => {
+            let r = std::fs::create_dir(path).map_err(|e| ThunderError::from_io(path, e));
+            Applied::whole(entry, r)
+        }
+        UndoEntry::Trash { items, trash_root } => {
+            let (done, left, err) = each(items, |(orig, _)| {
+                move_to_trash_sync(orig, &trash_root).map(|it| (orig.clone(), it.trash_name))
+            });
+            Applied::split(
+                UndoEntry::Trash { items: done, trash_root: trash_root.clone() },
+                UndoEntry::Trash { items: left, trash_root },
+                err,
+            )
+        }
+        UndoEntry::Move { pairs } => {
+            let (done, left, err) = each(pairs, |(orig, moved)| {
+                move_merge(orig, moved).map(|()| (orig.clone(), moved.clone()))
+            });
+            Applied::split(UndoEntry::Move { pairs: done }, UndoEntry::Move { pairs: left }, err)
+        }
+        UndoEntry::Copy { pairs } => {
+            let (done, left, err) = each(pairs, |(src, copy)| {
+                copy_tree(src, copy).map(|()| (src.clone(), copy.clone()))
+            });
+            Applied::split(UndoEntry::Copy { pairs: done }, UndoEntry::Copy { pairs: left }, err)
+        }
+        UndoEntry::Link { links } => {
+            let (done, left, err) = each(links, |(target, link)| {
+                std::os::unix::fs::symlink(target, link)
+                    .map_err(|e| ThunderError::from_io(link, e))
+                    .map(|()| (target.clone(), link.clone()))
+            });
+            Applied::split(UndoEntry::Link { links: done }, UndoEntry::Link { links: left }, err)
+        }
+        UndoEntry::Create { .. } => Applied { done: None, left: None, error: None },
+        UndoEntry::Group(v) => group(v, reapply),
+    }
+}
+
+fn group(v: Vec<UndoEntry>, mut f: impl FnMut(UndoEntry) -> Applied) -> Applied {
+    let (mut done, mut left, mut error) = (Vec::new(), Vec::new(), None);
+    for e in v {
+        let a = f(e);
+        done.extend(a.done.filter(|e| !e.is_empty()));
+        left.extend(a.left.filter(|e| !e.is_empty()));
+        error = error.or(a.error);
+    }
+    Applied { done: Some(UndoEntry::Group(done)), left: Some(UndoEntry::Group(left)), error }
+}
+
+fn changed(p: &Path) -> ThunderError {
+    ThunderError::Op(format!("{} was changed afterwards and was kept", p.display()))
+}
+
+/// Deletes something an operation created, unless it or anything in it was touched since.
+/// The inode change time is used because programs cannot set it.
+fn remove_created(path: &Path, at: (i64, i64)) -> Result<()> {
+    if !exists(path) {
+        return Ok(());
+    }
+    for e in walkdir::WalkDir::new(path).follow_links(false) {
+        let e = e.map_err(|e| ThunderError::Op(e.to_string()))?;
+        let m = e.metadata().map_err(|e| ThunderError::Op(e.to_string()))?;
+        if (m.ctime(), m.ctime_nsec()) > at {
+            return Err(changed(e.path()));
+        }
+    }
+    remove_tree(path, &mut |_| true)
 }

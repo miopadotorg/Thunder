@@ -1,4 +1,4 @@
-// src/fs/mod.rs — Core filesystem domain types and zero-allocation formatters
+// src/fs/mod.rs — Core filesystem domain types, sorting and formatting
 pub mod archive;
 pub mod desktop;
 pub mod history;
@@ -10,6 +10,7 @@ pub mod scanner;
 pub mod search;
 pub mod thumbnail;
 pub mod trash;
+pub mod util;
 pub mod watcher;
 
 use std::path::PathBuf;
@@ -86,14 +87,7 @@ impl FileEntry {
     }
 
     pub fn is_archive(&self) -> bool {
-        if self.is_dir {
-            return false;
-        }
-        let lower = self.name.to_ascii_lowercase();
-        lower.ends_with(".zip")
-            || lower.ends_with(".tar")
-            || lower.ends_with(".tar.gz")
-            || lower.ends_with(".tgz")
+        !self.is_dir && archive::detect_archive_format(std::path::Path::new(&self.name)).is_some()
     }
 
     pub fn display_type(&self) -> &str {
@@ -137,62 +131,67 @@ impl SortOrder {
     }
 }
 
+/// Stands for a modification time that could not be determined.
+pub const UNKNOWN_TIME: i64 = i64::MIN;
+
 /// Formats byte counts in compact binary IEC units (`1.4 MiB`).
 pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     if bytes < 1024 {
         return format!("{bytes} B");
     }
     let mut val = bytes as f64;
     let mut idx = 0usize;
-    while val >= 1024.0 && idx < UNITS.len() - 1 {
+    // Values that would be rounded up to 1024 already belong to the next unit.
+    while val >= 1023.5 && idx < UNITS.len() - 1 {
         val /= 1024.0;
         idx += 1;
     }
-    if val >= 100.0 {
+    if val >= 99.95 {
         format!("{val:.0} {}", UNITS[idx])
     } else {
         format!("{val:.1} {}", UNITS[idx])
     }
 }
 
-/// Thread-safe POSIX localtime formatter using `libc::localtime_r`.
-pub fn format_timestamp(epoch_secs: i64) -> String {
-    if epoch_secs <= 0 {
-        return "—".into();
+/// Splits a timestamp into local date and time.
+pub fn local_tm(epoch_secs: i64) -> Option<libc::tm> {
+    if epoch_secs == UNKNOWN_TIME {
+        return None;
     }
     let t = epoch_secs as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
-    if ptr.is_null() {
-        return epoch_secs.to_string();
-    }
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min
-    )
+    (!ptr.is_null()).then_some(tm)
 }
 
-/// Formats POSIX mode bits into compact `rwxr-xr-x` string.
+pub fn format_timestamp(epoch_secs: i64) -> String {
+    match local_tm(epoch_secs) {
+        Some(tm) => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            tm.tm_year as i64 + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        ),
+        None => "—".into(),
+    }
+}
+
+/// Formats permission bits like `ls`: `rwxr-xr-x`, with `s` and `t` for the special bits.
 pub fn format_mode(mode: u32) -> String {
     let mut out = String::with_capacity(9);
-    let perms = [
-        (0o400, 'r'),
-        (0o200, 'w'),
-        (0o100, 'x'),
-        (0o040, 'r'),
-        (0o020, 'w'),
-        (0o010, 'x'),
-        (0o004, 'r'),
-        (0o002, 'w'),
-        (0o001, 'x'),
-    ];
-    for (bit, ch) in perms {
-        out.push(if mode & bit != 0 { ch } else { '-' });
+    for (shift, special, set) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')] {
+        let bits = mode >> shift;
+        out.push(if bits & 4 != 0 { 'r' } else { '-' });
+        out.push(if bits & 2 != 0 { 'w' } else { '-' });
+        out.push(match (mode & special != 0, bits & 1 != 0) {
+            (true, true) => set,
+            (true, false) => set.to_ascii_uppercase(),
+            (false, true) => 'x',
+            (false, false) => '-',
+        });
     }
     out
 }
@@ -236,43 +235,38 @@ pub fn compare_entries(
     }
 }
 
-/// Case-insensitive comparison with numeric chunk ordering (`file2 < file10`).
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let mut ia = a.bytes().peekable();
-    let mut ib = b.bytes().peekable();
-
+/// Case-insensitive comparison with numeric chunk ordering (`file2 < file10`). Names that differ
+/// only in case or leading zeros still get a fixed order.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let (mut ra, mut rb) = (a, b);
     loop {
-        match (ia.peek().copied(), ib.peek().copied()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
-                let mut na: u64 = 0;
-                let mut nb: u64 = 0;
-                let mut da = 0usize;
-                let mut db = 0usize;
-                while let Some(d) = ia.peek().copied().filter(|d| d.is_ascii_digit()) {
-                    na = na.saturating_mul(10).saturating_add((d - b'0') as u64);
-                    da += 1;
-                    ia.next();
-                }
-                while let Some(d) = ib.peek().copied().filter(|d| d.is_ascii_digit()) {
-                    nb = nb.saturating_mul(10).saturating_add((d - b'0') as u64);
-                    db += 1;
-                    ib.next();
-                }
-                let cmp = na.cmp(&nb).then_with(|| da.cmp(&db));
-                if cmp != std::cmp::Ordering::Equal {
-                    return cmp;
-                }
+        let (da, db) = (digits(ra), digits(rb));
+        if da > 0 && db > 0 {
+            let na = ra[..da].trim_start_matches('0');
+            let nb = rb[..db].trim_start_matches('0');
+            // Without leading zeros the longer run of digits is the larger number.
+            let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
+            if ord != Ordering::Equal {
+                return ord;
             }
-            (Some(ca), Some(cb)) => {
-                let cmp = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
-                if cmp != std::cmp::Ordering::Equal {
-                    return cmp;
+            (ra, rb) = (&ra[da..], &rb[db..]);
+            continue;
+        }
+        let (mut ca, mut cb) = (ra.chars(), rb.chars());
+        match (ca.next(), cb.next()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                if x != y {
+                    let ord = x.to_lowercase().cmp(y.to_lowercase());
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
                 }
-                ia.next();
-                ib.next();
+                (ra, rb) = (ca.as_str(), cb.as_str());
             }
         }
     }

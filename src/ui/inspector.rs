@@ -319,7 +319,7 @@ impl PreviewInspector {
             let payload = if is_image {
                 load_image_preview(p).await
             } else if is_archive {
-                match list_archive_dir(p, String::new()).await {
+                match list_archive_dir(p, String::new(), || true).await {
                     Ok(items) => {
                         let names: Vec<String> = items.iter().take(12).map(|i| i.name.clone()).collect();
                         Some(PreviewPayload::Lines {

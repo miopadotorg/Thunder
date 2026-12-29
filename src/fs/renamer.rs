@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use regex::RegexBuilder;
 
 use crate::error::{Result, ThunderError};
+use crate::fs::util::{io_for_rename, rename_noreplace, temp_sibling};
 use crate::fs::{format_timestamp, FileEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,15 +103,21 @@ pub fn preview_renames(entries: &[FileEntry], rule: &RenameRule) -> Result<Vec<R
 
     let mut previews = Vec::with_capacity(entries.len());
     let mut target_counts: HashMap<PathBuf, usize> = HashMap::new();
-    let source_set: HashSet<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
 
     for (idx, entry) in entries.iter().enumerate() {
-        let num = rule.num_start + (idx as i64) * rule.num_step;
-        let num_str = format!("{num:0width$}", width = rule.num_pad.max(1));
+        let num = rule
+            .num_start
+            .saturating_add((idx as i64).saturating_mul(rule.num_step));
+        let num_str = format!("{num:0width$}", width = rule.num_pad.clamp(1, 20));
 
         let (stem, ext) = split_stem_ext(&entry.name, entry.is_dir);
         let mut base = if !rule.template.trim().is_empty() {
-            let meta = read_media_metadata(&entry.path);
+            let wants_media = rule.template.contains("{exif.") || rule.template.contains("{img.");
+            let meta = if wants_media && !entry.is_dir {
+                read_media_metadata(&entry.path)
+            } else {
+                MediaMetadata::default()
+            };
             expand_template(&rule.template, &stem, &ext, &num_str, entry.modified_ts, &meta)
         } else {
             entry.name.clone()
@@ -145,7 +152,7 @@ pub fn preview_renames(entries: &[FileEntry], rule: &RenameRule) -> Result<Vec<R
 
         let parent = entry.path.parent().unwrap_or_else(|| Path::new("/"));
         let new_path = parent.join(&base);
-        let status = if base.is_empty() || base.contains('/') || base.contains('\0') || base == "." || base == ".." {
+        let status = if !is_valid_name(&base) {
             RenameStatus::Invalid
         } else if base == entry.name {
             RenameStatus::Unchanged
@@ -163,78 +170,119 @@ pub fn preview_renames(entries: &[FileEntry], rule: &RenameRule) -> Result<Vec<R
         });
     }
 
-    // Mark duplicate targets or collisions with unrelated existing files.
-    for p in &mut previews {
-        if p.status != RenameStatus::Ready {
-            continue;
+    // A target is free if nothing is there, or if its current owner is itself being renamed away.
+    // Marking one row can block another that relied on it, so repeat until nothing changes.
+    let mut leaving: HashSet<PathBuf> = previews
+        .iter()
+        .filter(|p| p.status == RenameStatus::Ready)
+        .map(|p| p.original_path.clone())
+        .collect();
+    loop {
+        let mut changed = false;
+        for p in previews.iter_mut().filter(|p| p.status == RenameStatus::Ready) {
+            let duplicate = target_counts.get(&p.new_path).copied().unwrap_or(0) > 1;
+            if duplicate || (!leaving.contains(&p.new_path) && target_taken(p)) {
+                p.status = RenameStatus::Collision;
+                leaving.remove(&p.original_path);
+                changed = true;
+            }
         }
-        let dup_in_batch = target_counts.get(&p.new_path).copied().unwrap_or(0) > 1;
-        let collides_external =
-            !source_set.contains(&p.new_path) && std::fs::symlink_metadata(&p.new_path).is_ok();
-        if dup_in_batch || collides_external {
-            p.status = RenameStatus::Collision;
+        if !changed {
+            return Ok(previews);
         }
     }
-
-    Ok(previews)
 }
 
-/// Executes ready renames using a two-phase temporary rename strategy so cyclic swaps
-/// (`a.txt <-> b.txt`) and case-only renames succeed cleanly without clobbering.
+/// On case-insensitive disks `a.txt` → `A.txt` finds itself; that is not a collision.
+fn target_taken(p: &RenamePreview) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(there) = std::fs::symlink_metadata(&p.new_path) else {
+        return false;
+    };
+    let case_only = p.new_name.to_lowercase() == p.original_name.to_lowercase();
+    let same = std::fs::symlink_metadata(&p.original_path)
+        .is_ok_and(|m| (m.dev(), m.ino()) == (there.dev(), there.ino()));
+    !(case_only && same)
+}
+
+/// A name that can be used for one directory entry on Linux.
+pub fn is_valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && !name.contains(['/', '\0']) && name != "." && name != ".."
+}
+
+/// Executes ready renames so that cyclic swaps (`a.txt <-> b.txt`) and case-only renames work.
 pub async fn execute_renames(previews: Vec<RenamePreview>) -> Result<usize> {
     tokio::task::spawn_blocking(move || execute_renames_sync(&previews))
         .await
-        .map_err(|e| ThunderError::Config(e.to_string()))?
+        .map_err(|e| ThunderError::Op(e.to_string()))?
+}
+
+/// `(old, new)` pairs that a preview would rename, or an error if any row cannot be renamed.
+pub fn ready_pairs(previews: &[RenamePreview]) -> Result<Vec<(PathBuf, PathBuf)>> {
+    if let Some(p) = previews
+        .iter()
+        .find(|p| matches!(p.status, RenameStatus::Collision | RenameStatus::Invalid))
+    {
+        return Err(ThunderError::Op(format!(
+            "Cannot rename {} to “{}”: {}",
+            p.original_name,
+            p.new_name,
+            p.status.label().to_lowercase()
+        )));
+    }
+    Ok(previews
+        .iter()
+        .filter(|p| p.status == RenameStatus::Ready)
+        .map(|p| (p.original_path.clone(), p.new_path.clone()))
+        .collect())
 }
 
 pub fn execute_renames_sync(previews: &[RenamePreview]) -> Result<usize> {
-    let active: Vec<&RenamePreview> = previews
-        .iter()
-        .filter(|p| p.status == RenameStatus::Ready)
-        .collect();
-    if active.is_empty() {
-        return Ok(0);
-    }
+    let pairs = ready_pairs(previews)?;
+    rename_pairs(&pairs)?;
+    Ok(pairs.len())
+}
 
-    // Check none are colliding/invalid in active set.
-    for p in previews {
-        if matches!(p.status, RenameStatus::Collision | RenameStatus::Invalid) {
-            return Err(ThunderError::Config(format!(
-                "Cannot execute bulk rename with {} entry: {}",
-                p.status.label(),
-                p.new_name
-            )));
+/// Renames all pairs or none. Every file first moves to a temporary name so targets may overlap
+/// sources; any failure, such as a target that appeared meanwhile, puts everything back.
+pub fn rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<()> {
+    // `(original, where it is now)`
+    let mut moved: Vec<(&Path, PathBuf)> = Vec::with_capacity(pairs.len());
+    let roll_back = |moved: &[(&Path, PathBuf)]| {
+        // Renamed files step back to their temporary names first, because their final names may be
+        // the original names of others.
+        let staged: Vec<(&Path, PathBuf)> = moved
+            .iter()
+            .map(|(orig, cur)| {
+                let tmp = temp_sibling(cur);
+                match rename_noreplace(cur, &tmp) {
+                    Ok(()) => (*orig, tmp),
+                    Err(_) => (*orig, cur.clone()),
+                }
+            })
+            .collect();
+        for (orig, cur) in staged {
+            let _ = rename_noreplace(&cur, orig);
         }
-    }
+    };
 
-    let pid = std::process::id();
-    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(active.len());
-
-    // Phase 1: move originals to unique sibling temp names.
-    for (i, p) in active.iter().enumerate() {
-        let parent = p.original_path.parent().unwrap_or_else(|| Path::new("/"));
-        let tmp = parent.join(format!(".thunder-ren-{pid}-{i}.tmp"));
-        if let Err(e) = std::fs::rename(&p.original_path, &tmp) {
-            // Roll back already staged items.
-            for (orig, staged_tmp) in staged.into_iter().rev() {
-                let _ = std::fs::rename(staged_tmp, orig);
-            }
-            return Err(ThunderError::from_io(&p.original_path, e));
+    for (from, _) in pairs {
+        let tmp = temp_sibling(from);
+        if let Err(e) = rename_noreplace(from, &tmp) {
+            roll_back(&moved);
+            return Err(ThunderError::from_io(from, e));
         }
-        staged.push((p.original_path.clone(), tmp));
+        moved.push((from, tmp));
     }
-
-    // Phase 2: move staged temps to final destination names.
-    let mut done = 0usize;
-    for (i, p) in active.iter().enumerate() {
-        let tmp = &staged[i].1;
-        if let Err(e) = std::fs::rename(tmp, &p.new_path) {
-            return Err(ThunderError::from_io(&p.new_path, e));
+    for (i, (from, to)) in pairs.iter().enumerate() {
+        let tmp = moved[i].1.clone();
+        if let Err(e) = rename_noreplace(&tmp, to) {
+            roll_back(&moved);
+            return Err(io_for_rename(from, to, e));
         }
-        done += 1;
+        moved[i].1 = to.clone();
     }
-
-    Ok(done)
+    Ok(())
 }
 
 fn split_stem_ext(name: &str, is_dir: bool) -> (String, String) {
@@ -255,25 +303,38 @@ fn expand_template(
     mtime_ts: i64,
     meta: &MediaMetadata,
 ) -> String {
-    let mtime = format_timestamp(mtime_ts)
-        .replace(':', "-")
-        .replace(' ', "_");
-    let mut out = template
-        .replace("{name}", stem)
-        .replace("{ext}", ext)
-        .replace("{num}", num)
-        .replace("{mtime}", &mtime)
-        .replace("{exif.date}", meta.exif_date.as_deref().unwrap_or(""))
-        .replace("{exif.make}", meta.exif_make.as_deref().unwrap_or(""))
-        .replace("{exif.model}", meta.exif_model.as_deref().unwrap_or(""))
-        .replace(
-            "{img.width}",
-            &meta.width.map(|w| w.to_string()).unwrap_or_default(),
-        )
-        .replace(
-            "{img.height}",
-            &meta.height.map(|h| h.to_string()).unwrap_or_default(),
-        );
+    let mtime = format_timestamp(mtime_ts).replace(':', "-").replace(' ', "_");
+    // Values from file metadata may contain slashes, which cannot be part of a name.
+    let tag = |v: &Option<String>| v.as_deref().unwrap_or("").replace('/', "-");
+    let num_of = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_default();
+
+    // One pass, so placeholder-like text inside the original name is left alone.
+    let mut out = String::with_capacity(template.len() + stem.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let Some(close) = rest.find('}') else { break };
+        let value = match &rest[..=close] {
+            "{name}" => stem.to_string(),
+            "{ext}" => ext.to_string(),
+            "{num}" => num.to_string(),
+            "{mtime}" => mtime.clone(),
+            "{exif.date}" => tag(&meta.exif_date),
+            "{exif.make}" => tag(&meta.exif_make),
+            "{exif.model}" => tag(&meta.exif_model),
+            "{img.width}" => num_of(meta.width),
+            "{img.height}" => num_of(meta.height),
+            _ => {
+                out.push('{');
+                rest = &rest[1..];
+                continue;
+            }
+        };
+        out.push_str(&value);
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
     // Avoid trailing dot if `{ext}` was empty.
     if ext.is_empty() && out.ends_with('.') && template.ends_with(".{ext}") {
         out.pop();
@@ -361,14 +422,18 @@ fn split_words(text: &str) -> Vec<String> {
 
 pub fn read_media_metadata(path: &Path) -> MediaMetadata {
     use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else {
+    // Opening a FIFO or device would block or have side effects.
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return MediaMetadata::default();
+    }
+    let Ok(f) = std::fs::File::open(path) else {
         return MediaMetadata::default();
     };
-    let mut buf = vec![0u8; 64 * 1024];
-    let Ok(n) = f.read(&mut buf) else {
+    // Camera files often carry a large embedded preview before the size marker.
+    let mut buf = Vec::new();
+    if f.take(512 * 1024).read_to_end(&mut buf).is_err() {
         return MediaMetadata::default();
-    };
-    buf.truncate(n);
+    }
     parse_media_metadata_bytes(&buf)
 }
 
@@ -402,7 +467,7 @@ pub fn parse_media_metadata_bytes(data: &[u8]) -> MediaMetadata {
                 parse_tiff_exif(&seg[6..], &mut meta);
             }
             // SOF0 / SOF2 dimensions
-            if matches!(marker, 0xC0 | 0xC2) && seg.len() >= 5 {
+            if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) && seg.len() >= 5 {
                 meta.height = Some(u16::from_be_bytes([seg[1], seg[2]]) as u32);
                 meta.width = Some(u16::from_be_bytes([seg[3], seg[4]]) as u32);
             }

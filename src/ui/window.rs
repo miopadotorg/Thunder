@@ -797,6 +797,7 @@ impl ThunderWindow {
                         OpsEvent::Conflict(req) => {
                             open_conflict_dialog(&tw_ops.window, req);
                         }
+                        OpsEvent::Error(_) => {}
                         OpsEvent::DirDirty(dir) => {
                             if tw_ops.left_pane.current_dir() == dir {
                                 tw_ops.left_pane.reload();
