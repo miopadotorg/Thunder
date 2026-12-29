@@ -82,6 +82,8 @@ pub enum FileOpKind {
         archive: PathBuf,
         members: Vec<String>,
         dest_dir: PathBuf,
+        /// For opening or copying files out of an archive; not something to undo.
+        temporary: bool,
     },
     Compress {
         sources: Vec<PathBuf>,
@@ -788,7 +790,7 @@ impl Job {
                 Ok(())
             }
             FileOpKind::Extract { archives, dest_dir } => self.extract(&archives, &dest_dir),
-            FileOpKind::ExtractMembers { archive, members, dest_dir } => {
+            FileOpKind::ExtractMembers { archive, members, dest_dir, temporary } => {
                 self.files_total = 1;
                 self.bytes_total = archive::archive_len(&archive);
                 self.begin(&archive)?;
@@ -798,7 +800,9 @@ impl Job {
                 self.dirty.push(dest_dir);
                 self.completed_items = made.len();
                 self.results.clone_from(&made);
-                self.undo.push(UndoEntry::Create { label: "Extract", paths: made });
+                if !temporary {
+                    self.undo.push(UndoEntry::Create { label: "Extract", paths: made });
+                }
                 Ok(())
             }
             FileOpKind::Compress { sources, archive } => self.compress(&sources, &archive),

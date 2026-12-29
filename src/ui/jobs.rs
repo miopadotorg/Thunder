@@ -84,6 +84,7 @@ impl AppContext {
             _ => Vec::new(),
         };
         let undoable = !matches!(op, FileOpKind::Delete { .. } | FileOpKind::EmptyTrash { .. } | FileOpKind::Restore { .. });
+        let quiet = matches!(op, FileOpKind::ExtractMembers { temporary: true, .. });
         let id = self.runtime.ops.submit(op);
         let waiter = move |job: &JobProgress| {
             if job.status == JobStatus::Completed && job.error.is_none() {
@@ -99,6 +100,9 @@ impl AppContext {
                 ctx.items_renamed(moves);
             }
             done(job);
+            if quiet && job.error.is_none() {
+                return;
+            }
             let text = match (&job.error, job.summary.is_empty()) {
                 (Some(e), true) => format!("{} failed: {e}", job.label),
                 (_, false) => job.summary.clone(),

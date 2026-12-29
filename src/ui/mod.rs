@@ -1,6 +1,8 @@
 // src/ui/mod.rs — Native GTK4 UI layer (strictly virtualized models, zero blocking I/O)
+pub mod appearance;
 pub mod cells;
 pub mod clipboard;
+pub mod commands;
 pub mod context;
 pub mod devices;
 pub mod dialogs;
@@ -11,12 +13,14 @@ pub mod jobs;
 pub mod keys;
 pub mod location;
 pub mod menu;
+pub mod open;
 pub mod pane;
 pub mod pathbar;
 pub mod sidebar;
 pub mod terminal_drawer;
 pub mod thumbs;
 pub mod tree;
+pub mod window;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -239,6 +243,11 @@ pub fn build_theme_css(opts: &ThemeOptions) -> String {
         };
 
     let accent = accent_hex(&opts.accent).unwrap_or(default_accent);
+    // Menus and dialogs are not see-through, as text on top of other text is hard to read.
+    let solid = match win_bg.strip_prefix("rgba(").and_then(|c| c.rsplit_once(',')) {
+        Some((rgb, _)) => format!("rgb({rgb})"),
+        None => "@theme_bg_color".to_string(),
+    };
     let active_bg = if is_native && accent_hex(&opts.accent).is_none() {
         "alpha(@theme_selected_bg_color, 0.24)".to_string()
     } else {
@@ -599,6 +608,115 @@ window.thunder-window paned > separator {{
     letter-spacing: 0.05em;
     opacity: 0.55;
     margin-top: 4px;
+}}
+
+/* Menus and dialogs */
+window.thunder-window popover > contents,
+window.thunder-dialog popover > contents {{
+    background-color: {solid};
+    background-image: none;
+    border: 1px solid {border_css};
+    border-radius: {pill_radius}px;
+    {fg_css}
+}}
+
+window.thunder-window popover > arrow,
+window.thunder-dialog popover > arrow {{
+    background-color: {solid};
+    border: 1px solid {border_css};
+}}
+
+window.thunder-window popover modelbutton:hover,
+window.thunder-window popover modelbutton:selected {{
+    background-color: {active_bg};
+}}
+
+window.thunder-dialog {{
+    background-color: {solid};
+    font-size: {font_px}px;
+    {fg_css}
+}}
+
+window.thunder-dialog headerbar {{
+    background-color: {solid};
+    background-image: none;
+    border-bottom: 1px solid {border_css};
+    box-shadow: none;
+}}
+
+.thunder-toast {{
+    background-color: {solid};
+    border: 1px solid alpha({accent}, 0.55);
+    border-radius: {pill_radius}px;
+    padding: 6px 6px 6px 14px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    {fg_css}
+}}
+
+.thunder-busy > button {{
+    color: {accent};
+}}
+
+.thunder-jobs {{
+    padding: 6px;
+}}
+
+/* States of files and drop targets */
+.thunder-drop {{
+    background-color: {active_bg};
+    box-shadow: inset 0 0 0 2px {accent};
+}}
+
+.thunder-cut {{
+    opacity: 0.5;
+}}
+
+.thunder-hidden {{
+    opacity: 0.7;
+}}
+
+.thunder-detail {{
+    opacity: 0.68;
+    font-size: 0.9em;
+}}
+
+.thunder-compact-card {{
+    padding: {row_pad_v}px 8px;
+}}
+
+.thunder-empty {{
+    opacity: 0.62;
+    padding: 24px;
+}}
+
+.thunder-path-row {{
+    padding: 5px 8px;
+    border-bottom: 1px solid {border_css};
+}}
+
+.thunder-breadcrumb-current {{
+    font-weight: 700;
+}}
+
+.thunder-tree,
+.thunder-tree > row {{
+    background-color: transparent;
+    background-image: none;
+}}
+
+.thunder-tree > row {{
+    padding: 0;
+    margin: 0;
+    border-radius: {radius}px;
+}}
+
+.thunder-tree > row:hover {{
+    background-color: {pill_bg};
+}}
+
+.thunder-tree > row:selected {{
+    background-color: {active_bg};
+    box-shadow: inset 0 0 0 1px alpha({accent}, 0.45);
 }}
 
 /* Circular color swatch buttons & folder tag dots */

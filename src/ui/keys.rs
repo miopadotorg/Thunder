@@ -219,6 +219,16 @@ impl Accel {
         out + self.key.name().unwrap_or_default().as_str()
     }
 
+    fn is_function_key(&self) -> bool {
+        self.key.name().is_some_and(|n| n.len() > 1 && n.starts_with('F') && n[1..].parse::<u8>().is_ok())
+    }
+
+    /// Whether this is a key such as Space, Enter or Delete that a focused button or list needs
+    /// itself.
+    pub fn is_plain(&self) -> bool {
+        !self.is_function_key() && !self.mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK)
+    }
+
     /// Whether a text field needs this combination itself.
     pub fn edits_text(&self) -> bool {
         use gdk::Key as K;
@@ -227,8 +237,7 @@ impl Accel {
             K::a, K::c, K::v, K::x, K::z, K::y, K::BackSpace, K::Delete, K::Insert, K::Left, K::Right,
             K::Up, K::Down, K::Home, K::End, K::Return, K::Tab, K::Menu, K::period, K::semicolon,
         ];
-        let function = self.key.name().is_some_and(|n| n.len() > 1 && n.starts_with('F') && n[1..].parse::<u8>().is_ok());
-        !function && (!command || (editing.contains(&self.key) && !self.mods.contains(gdk::ModifierType::ALT_MASK)))
+        !self.is_function_key() && (!command || (editing.contains(&self.key) && !self.mods.contains(gdk::ModifierType::ALT_MASK)))
     }
 }
 

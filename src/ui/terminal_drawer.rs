@@ -209,6 +209,11 @@ impl TerminalDrawer {
         self.0.widget.reveals_child()
     }
 
+    /// Whether a program is running in it.
+    pub fn is_busy(&self) -> bool {
+        self.0.pty.borrow().as_ref().is_some_and(|p| !p.is_idle())
+    }
+
     pub fn has_focus(&self) -> bool {
         self.0.widget.focus_child().is_some()
     }
@@ -237,6 +242,18 @@ impl TerminalDrawer {
         }
     }
 
+    /// Opens the drawer and runs a program in `dir`. Fails while another one is running there.
+    pub fn run(&self, dir: &Path, program: &Path) -> Result<(), String> {
+        use std::os::unix::ffi::OsStrExt;
+        let quoted = shlex::bytes::try_quote(program.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        if self.is_busy() {
+            return Err("Another program is still running in the terminal".into());
+        }
+        self.show(dir);
+        self.write(&[&quoted[..], b"\n"].concat());
+        Ok(())
+    }
+
     fn write(&self, bytes: &[u8]) {
         if let Some(p) = &*self.0.pty.borrow() {
             let _ = p.write_bytes(bytes);
@@ -256,9 +273,10 @@ impl TerminalDrawer {
             self.start(&home);
         }
         if let Some(p) = &*self.0.pty.borrow() {
+            let secret = p.wants_password();
             let _ = p.send_command(&text);
             let mut history = self.0.history.borrow_mut();
-            if !p.wants_password() && !text.trim().is_empty() && history.last() != Some(&text) {
+            if !secret && !text.trim().is_empty() && history.last() != Some(&text) {
                 history.push(text);
                 if history.len() > MAX_HISTORY {
                     history.remove(0);

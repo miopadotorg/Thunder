@@ -87,6 +87,8 @@ pub enum PaneEvent {
     Location,
     /// The items or the selection changed.
     Contents,
+    /// Folders appeared in the folder shown, or went away.
+    Folders,
     /// View, sorting or columns changed.
     View,
     /// Items were double-clicked, or Enter was pressed on them.
@@ -987,15 +989,19 @@ impl FilePane {
         let Some(read) = read.await.filter(|_| self.is_current(generation)) else { return };
         let mut gone = HashSet::new();
         let mut new = Vec::new();
-        let mut moved = false;
+        let (mut moved, mut folders) = (false, false);
         for (entry, path) in read {
             let known = self.by_path.borrow().get(&path).cloned();
             match (known, entry) {
                 (Some(obj), Some(e)) => moved |= self.update_item(&obj, e),
-                (Some(_), None) => {
+                (Some(obj), None) => {
+                    folders |= obj.with_entry(|e| e.is_dir);
                     gone.insert(path);
                 }
-                (None, Some(e)) if !self.is_searching() && (self.show_hidden.get() || !e.is_hidden) => new.push((e, None)),
+                (None, Some(e)) if !self.is_searching() && (self.show_hidden.get() || !e.is_hidden) => {
+                    folders |= e.is_dir;
+                    new.push((e, None));
+                }
                 _ => {}
             }
         }
@@ -1006,6 +1012,9 @@ impl FilePane {
         }
         self.contents_changed();
         self.update_message();
+        if folders {
+            self.emit(PaneEvent::Folders);
+        }
     }
 
     /// Returns true if the item may belong to another place in the order.
@@ -1817,6 +1826,11 @@ impl FilePane {
         self.entry_at(pos).map(|e| e.path.clone())
     }
 
+    /// Whether the folder shown has an item with this name, as far as is known.
+    pub fn has_name(&self, name: &str) -> bool {
+        self.location().folder().is_some_and(|dir| self.by_path.borrow().contains_key(&dir.join(name)))
+    }
+
     pub fn item_count(&self) -> u32 {
         self.selection.n_items()
     }
@@ -1913,7 +1927,7 @@ impl FilePane {
         self.show_position(pos, true, true);
     }
 
-    fn has_focus(&self) -> bool {
+    pub fn has_focus(&self) -> bool {
         self.widget.root().and_then(|r| r.focus()).is_some_and(|f| f.is_ancestor(&self.scroll))
     }
 

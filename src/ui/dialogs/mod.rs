@@ -1,12 +1,14 @@
 // src/ui/dialogs/mod.rs — Dialogs and the parts they share
 mod actions;
+mod archive;
 mod jobs;
 mod open;
 mod properties;
 mod rename;
 
 pub use actions::open_custom_actions_dialog;
-pub use jobs::{open_conflict_dialog, open_error_dialog, JobsPanel};
+pub use archive::ask_archive;
+pub use jobs::{open_conflict_dialog, open_error_dialog, progress, JobsPanel};
 pub use open::{mount_uri, open_connect_server_dialog, open_with_dialog};
 pub use properties::open_properties_dialog;
 pub use rename::open_bulk_renamer;

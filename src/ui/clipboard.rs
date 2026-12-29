@@ -119,6 +119,11 @@ pub async fn read_image() -> Option<glib::Bytes> {
     Some(clip.read_texture_future().await.ok()??.save_to_png_bytes())
 }
 
+pub async fn read_text() -> Option<String> {
+    let text = clipboard()?.read_text_future().await.ok()??;
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 impl AppContext {
     pub fn set_clipboard_files(&self, paths: Vec<PathBuf>, cut: bool) {
         let Some(clip) = clipboard() else { return };

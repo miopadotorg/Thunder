@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use gtk4::prelude::*;
 use gtk4::{gdk, DropTarget, Widget};
 
-use crate::fs::ops::FileOpKind;
+use crate::fs::ops::{FileOpKind, JobProgress};
 use crate::fs::util::is_same_or_inside;
 use crate::ui::context::AppContext;
 
@@ -54,6 +54,11 @@ impl AppContext {
     }
 
     pub fn drop_files(&self, files: Vec<PathBuf>, dest: Dest, action: gdk::DragAction) {
+        self.transfer(files, dest, action, |_| {});
+    }
+
+    /// Copies, moves or links files, and calls `done` when that has ended.
+    pub fn transfer(&self, files: Vec<PathBuf>, dest: Dest, action: gdk::DragAction, done: impl FnOnce(&JobProgress) + 'static) {
         let op = match dest {
             Dest::Trash => FileOpKind::Trash { targets: files, trash_root: self.xdg.trash_dir.clone() },
             Dest::Folder(dest_dir) => {
@@ -68,7 +73,7 @@ impl AppContext {
                 }
             }
         };
-        self.submit(op);
+        self.submit_then(op, done);
     }
 }
 

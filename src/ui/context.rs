@@ -133,6 +133,8 @@ pub struct Shared {
     pub events: Signal<AppEvent>,
     /// Problems found while starting, shown by the first window.
     pub notices: RefCell<Vec<String>>,
+    /// Private folders for files taken out of archives, removed when the program ends.
+    temp_dirs: RefCell<Vec<PathBuf>>,
     special_icons: HashMap<PathBuf, &'static str>,
     type_icons: RefCell<HashMap<String, gio::Icon>>,
 }
@@ -179,6 +181,7 @@ impl AppContext {
             devices: Devices::default(),
             events: Signal::default(),
             notices: RefCell::new(notices),
+            temp_dirs: RefCell::default(),
             special_icons: special_folder_icons(),
             type_icons: RefCell::default(),
             session: RefCell::new(session),
@@ -200,6 +203,28 @@ impl AppContext {
     pub fn trash_roots(&self) -> Vec<PathBuf> {
         let mounts: Vec<PathBuf> = self.runtime.mounts.snapshot().into_iter().map(|m| m.mount_point).collect();
         crate::fs::trash::all_trash_roots(&self.xdg.trash_dir, &mounts)
+    }
+
+    /// Makes a folder only this user can read.
+    pub fn new_temp_dir(&self) -> crate::error::Result<PathBuf> {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let base = std::env::temp_dir();
+        for _ in 0..1000 {
+            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = base.join(format!("thunder-fm-{}-{n}", std::process::id()));
+            if dir.symlink_metadata().is_err() {
+                crate::fs::util::create_private_dir(&dir)?;
+                self.temp_dirs.borrow_mut().push(dir.clone());
+                return Ok(dir);
+            }
+        }
+        Err(crate::error::ThunderError::AlreadyExists(base))
+    }
+
+    pub fn remove_temp_dirs(&self) {
+        for dir in self.temp_dirs.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     // -- Icons ----------------------------------------------------------------------------------
@@ -250,6 +275,27 @@ impl AppContext {
 
     pub fn set_folder_color(&self, paths: &[PathBuf], color: Option<&str>) {
         self.folder_colors.set_many(paths, color, &self.runtime);
+        self.events.emit(&AppEvent::FolderColors);
+    }
+
+    /// Changes the appearance of all windows and remembers it.
+    pub fn change_look(&self, change: impl FnOnce(&mut ThemeOptions)) {
+        self.look.update(change);
+        let t = self.look.theme();
+        let mut s = self.session.borrow_mut();
+        s.window_opacity = t.opacity;
+        s.glass_theme = t.preset;
+        s.accent_color = t.accent;
+        s.corner_radius = t.corner_radius;
+        s.font_size = t.font_size;
+        s.compact_rows = t.compact_rows;
+        s.alternating_rows = t.alternating_rows;
+    }
+
+    /// The color of folders that have none of their own; "system" for the icon theme's folder.
+    pub fn set_default_folder_color(&self, id: &str) {
+        self.default_folder_color.replace(id.to_string());
+        self.session.borrow_mut().default_folder_color = id.to_string();
         self.events.emit(&AppEvent::FolderColors);
     }
 

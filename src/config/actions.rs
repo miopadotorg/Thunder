@@ -23,7 +23,7 @@ pub struct ActionsFile {
     pub actions: Vec<CustomAction>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CustomAction {
     pub id: String,
     pub name: String,

@@ -262,6 +262,19 @@ fn custom_actions(b: &Builder, entries: &[FileEntry]) {
     }
 }
 
+/// The menu behind the button at the end of the title bar.
+pub fn main_menu(ctx: &AppContext) -> gio::Menu {
+    let b = Builder { ctx, menu: gio::Menu::new() };
+    b.section().cmd("New Window", "new-window").cmd("New Tab", "new-tab").cmd("Reopen Closed Tab", "reopen-tab");
+    b.section().cmd("New Folder…", "new-folder").cmd("New File…", "new-file");
+    b.section().cmd("Undo", "undo").cmd("Redo", "redo");
+    b.section().cmd("Search in Subfolders", "search").cmd("Select by Pattern…", "select-pattern").cmd("Rename All…", "bulk-rename");
+    b.section().cmd("Show Hidden Files", "show-hidden").cmd("Vim Keys", "vim-mode");
+    b.section().cmd("Connect to Server…", "connect-server").cmd("Custom Actions…", "custom-actions");
+    b.section().cmd("Keyboard Shortcuts", "shortcuts").cmd("About Thunder", "about");
+    b.menu
+}
+
 /// The files in the user's Templates folder, which are offered when a new file is made.
 pub fn templates() -> Vec<(String, PathBuf)> {
     let Some(dir) = dirs::template_dir().filter(|d| Some(d) != dirs::home_dir().as_ref()) else { return Vec::new() };
