@@ -110,6 +110,17 @@ impl Style {
 /// Asks a question and gives the number of the button that was pressed. Closing the dialog, or
 /// pressing its Cancel button, gives none. The last button is the default.
 pub async fn choose(parent: Option<&Window>, title: &str, text: &str, buttons: &[(&str, Style)]) -> Option<usize> {
+    choose_from(parent, title, text, buttons, buttons.len().checked_sub(1)).await
+}
+
+/// Like `choose`, but Enter presses the button with the number `default`, or else Cancel.
+pub async fn choose_from(
+    parent: Option<&Window>,
+    title: &str,
+    text: &str,
+    buttons: &[(&str, Style)],
+    default: Option<usize>,
+) -> Option<usize> {
     let (win, root) = dialog_window(parent, title, 420);
     win.set_resizable(false);
     root.append(&Label::builder().label(title).xalign(0.0).wrap(true).css_classes(["title-4"]).build());
@@ -125,7 +136,7 @@ pub async fn choose(parent: Option<&Window>, title: &str, text: &str, buttons: &
         move |_| win.close()
     ));
     row.append(&cancel);
-    let mut last = cancel;
+    let mut focus = cancel;
     for (i, (label, style)) in buttons.iter().enumerate() {
         let b = Button::with_label(label);
         style.apply(&b);
@@ -139,7 +150,9 @@ pub async fn choose(parent: Option<&Window>, title: &str, text: &str, buttons: &
             }
         ));
         row.append(&b);
-        last = b;
+        if default == Some(i) {
+            focus = b;
+        }
     }
     root.append(&row);
     // The question also ends when the window goes away in another way.
@@ -147,7 +160,7 @@ pub async fn choose(parent: Option<&Window>, title: &str, text: &str, buttons: &
         tx.close();
     });
     win.present();
-    last.grab_focus();
+    focus.grab_focus();
     rx.recv().await.ok()
 }
 

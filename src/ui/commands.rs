@@ -29,7 +29,7 @@ use crate::ui::ACCENT_SWATCHES;
 /// Commands that need selected items.
 const NEEDS_SELECTION: &[&str] = &[
     "open", "open-in-tab", "open-in-window", "copy", "cut", "duplicate", "link", "rename", "trash", "delete", "restore",
-    "compress", "copy-to-other-pane", "move-to-other-pane",
+    "compress", "copy-to-other-pane", "move-to-other-pane", "open-with-other",
 ];
 
 /// Names the items in a question.
@@ -326,10 +326,16 @@ impl ThunderWindow {
                 .modal(true)
                 .program_name("Thunder")
                 .version(env!("CARGO_PKG_VERSION"))
-                .logo_icon_name("thunder-fm")
                 .comments("A fast file manager for Linux")
                 .license_type(gtk4::License::Agpl30)
                 .build();
+            let icons = gtk4::IconTheme::for_display(&WidgetExt::display(&w.window));
+            let own = glib::Bytes::from_static(include_bytes!("../../assets/thunder-fm.svg"));
+            match gdk::Texture::from_bytes(&own) {
+                // Without an installation there is no icon with this name.
+                Ok(logo) if !icons.has_icon("thunder-fm") => about.set_logo(Some(&logo)),
+                _ => about.set_logo_icon_name(Some("thunder-fm")),
+            }
             about.add_css_class("thunder-dialog");
             about.present();
         });
@@ -920,6 +926,7 @@ impl ThunderWindow {
                 self.terminal.sync_dir(&self.pane().location().nearest_folder());
                 Ok(())
             }
+            "open-with" => run("open-with-other"),
             // Every other command can be used by its name too.
             other if COMMANDS.iter().any(|c| c.action == other) => run(other),
             other => Err(format!("There is no command “{other}”. Press F1 for a list.")),

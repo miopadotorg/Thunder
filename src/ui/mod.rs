@@ -476,6 +476,12 @@ window.thunder-window paned > separator {{
     border-radius: {pill_radius}px;
 }}
 
+/* The default theme keeps a lot of space around boxes in grids. */
+.thunder-pane gridview > child box {{
+    margin: 0;
+    border-spacing: 0;
+}}
+
 .thunder-pane gridview > child:hover {{
     background-color: {pill_bg};
 }}
@@ -700,8 +706,18 @@ window.thunder-dialog headerbar {{
     font-size: 0.9em;
 }}
 
+.thunder-pane gridview.thunder-compact > child {{
+    margin: 1px 2px;
+    padding: 0;
+}}
+
 .thunder-compact-card {{
     padding: {row_pad_v}px 8px;
+}}
+
+window.thunder-window *:focus-visible,
+window.thunder-dialog *:focus-visible {{
+    outline-color: alpha({accent}, 0.6);
 }}
 
 .thunder-empty {{

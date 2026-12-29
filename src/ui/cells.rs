@@ -151,8 +151,8 @@ impl FileCell {
                     label.set_hexpand(true);
                     if kind == CellKind::Compact {
                         cell.add_css_class("thunder-compact-card");
-                        label.set_width_chars(26);
-                        label.set_max_width_chars(26);
+                        label.set_width_chars(22);
+                        label.set_max_width_chars(22);
                     }
                 }
             }

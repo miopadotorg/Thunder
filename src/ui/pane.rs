@@ -1065,7 +1065,7 @@ impl FilePane {
             self.sort_model.set_incremental(self.store.n_items() as usize + objects.len() > SORT_AT_ONCE as usize);
             self.store.splice(self.store.n_items(), 0, &objects);
             self.message.set_visible(false);
-            if self.rest.has_focus() {
+            if self.rest.is_focus() {
                 self.focus_files();
             }
         }
@@ -1109,7 +1109,7 @@ impl FilePane {
             if self.selection.selection().is_empty() {
                 self.show_position(pos.min(n - 1), true, had_focus);
             }
-            if self.rest.has_focus() {
+            if self.rest.is_focus() {
                 self.focus_files();
             }
         }
@@ -1782,6 +1782,11 @@ impl FilePane {
     fn rebuild_factories(&self) {
         let hidden = self.show_hidden.get();
         let make = |kind, px| factory(&self.ctx, kind, px, hidden);
+        if self.view.get() == ViewMode::Compact {
+            self.grid_view.add_css_class("thunder-compact");
+        } else {
+            self.grid_view.remove_css_class("thunder-compact");
+        }
         match self.view.get() {
             ViewMode::List => {
                 self.name_column.set_factory(Some(&make(CellKind::Name, self.icon_list.get())));
@@ -1959,13 +1964,32 @@ impl FilePane {
     }
 
     pub fn focus_files(&self) {
-        if self.rest.has_focus() || !self.has_focus() {
+        if self.rest.is_focus() || !self.has_focus() {
             if self.selection.n_items() > 0 && self.view_widget().grab_focus() {
                 self.rest.set_visible(false);
             } else {
                 self.rest_focus();
+                if self.selection.n_items() > 0 {
+                    self.focus_when_drawn();
+                }
             }
         }
+    }
+
+    /// A list that was just filled has no rows yet, and so nothing that could have the focus.
+    /// Tries again with the next frames, unless something else gets the focus before.
+    fn focus_when_drawn(&self) {
+        let (rest, view, tries) = (self.rest.clone(), self.view_widget(), Cell::new(0));
+        self.rest.add_tick_callback(move |_, _| {
+            if !rest.is_focus() || tries.replace(tries.get() + 1) > 30 {
+                return glib::ControlFlow::Break;
+            }
+            if view.is_mapped() && view.grab_focus() {
+                rest.set_visible(false);
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     /// Keeps the keyboard focus in this pane although no file can have it. Otherwise it would

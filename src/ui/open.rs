@@ -94,15 +94,20 @@ pub async fn open_files(ctx: &AppContext, parent: Option<&Window>, files: Vec<Rc
     let checked = checked.await?;
 
     if let [(program, true)] = checked.as_slice() {
-        let default = desktop::default_app(&program.mime).filter(|_| !desktop::is_launcher(&program.path));
-        let show = default.map(|a| format!("Open With {}", a.display_name()));
+        let launcher = desktop::is_launcher(&program.path);
+        let show = match desktop::default_app(&program.mime) {
+            _ if launcher => None,
+            Some(a) => Some(format!("Open With {}", a.display_name())),
+            // Scripts can be read.
+            None => is_text_type(&program.mime).then(|| "Open With…".to_string()),
+        };
         let mut buttons: Vec<(&str, Style)> = Vec::new();
         let mut choices = Vec::new();
         if let Some(label) = &show {
             buttons.push((label, Style::Plain));
             choices.push(RunChoice::Show);
         }
-        if !desktop::is_launcher(&program.path) {
+        if !launcher {
             buttons.push(("Run in Terminal", Style::Plain));
             choices.push(RunChoice::RunInTerminal);
         }
@@ -110,7 +115,9 @@ pub async fn open_files(ctx: &AppContext, parent: Option<&Window>, files: Vec<Rc
         choices.push(RunChoice::Run);
         let title = format!("“{}” is a program", program.name);
         let text = "Only run it if you trust where it came from.";
-        match dialogs::choose(parent, &title, text, &buttons).await.map(|i| choices[i])? {
+        // Pressing Enter once too often must not run anything.
+        let default = show.is_some().then_some(0);
+        match dialogs::choose_from(parent, &title, text, &buttons, default).await.map(|i| choices[i])? {
             RunChoice::Show => {}
             choice => return Some((program.clone(), choice)),
         }
