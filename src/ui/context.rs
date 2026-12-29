@@ -14,6 +14,7 @@ use crate::fs::util::display_name;
 use crate::fs::FileEntry;
 use crate::runtime::RuntimeHub;
 use crate::ui::clipboard::FileClipboard;
+use crate::ui::devices::Devices;
 use crate::ui::jobs::JobCenter;
 use crate::ui::keys::KeyMap;
 use crate::ui::thumbs::ThumbQueue;
@@ -51,6 +52,8 @@ pub enum AppEvent {
     FolderColors,
     Bookmarks,
     Actions,
+    /// A disk or server was connected or removed.
+    Devices,
     /// The set of files waiting to be moved by a paste.
     CutFiles,
     Jobs,
@@ -126,6 +129,7 @@ pub struct Shared {
     pub clipboard: FileClipboard,
     pub jobs: JobCenter,
     pub thumbs: ThumbQueue,
+    pub devices: Devices,
     pub events: Signal<AppEvent>,
     /// Problems found while starting, shown by the first window.
     pub notices: RefCell<Vec<String>>,
@@ -172,6 +176,7 @@ impl AppContext {
             clipboard: FileClipboard::default(),
             jobs: JobCenter::default(),
             thumbs: ThumbQueue::new(runtime.clone()),
+            devices: Devices::default(),
             events: Signal::default(),
             notices: RefCell::new(notices),
             special_icons: special_folder_icons(),

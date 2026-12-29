@@ -1208,7 +1208,7 @@ impl FilePane {
                     self.show_location();
                 }
             }
-            AppEvent::Bookmarks | AppEvent::Actions | AppEvent::Jobs => {}
+            AppEvent::Bookmarks | AppEvent::Actions | AppEvent::Jobs | AppEvent::Devices => {}
         }
     }
 }

@@ -2,15 +2,21 @@
 pub mod cells;
 pub mod clipboard;
 pub mod context;
+pub mod devices;
 pub mod dialogs;
 pub mod dnd;
 pub mod file_object;
+pub mod inspector;
 pub mod jobs;
 pub mod keys;
 pub mod location;
+pub mod menu;
 pub mod pane;
 pub mod pathbar;
+pub mod sidebar;
+pub mod terminal_drawer;
 pub mod thumbs;
+pub mod tree;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

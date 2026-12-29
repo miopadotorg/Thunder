@@ -244,12 +244,19 @@ enum Escape {
     OscEscape,
 }
 
+/// In cleaned output: the rest of the line is erased.
+pub const ERASE_LINE: char = '\x0b';
+/// In cleaned output: everything shown is erased.
+pub const CLEAR_SCREEN: char = '\x0c';
+
 /// Turns raw terminal output into text. Characters and escape sequences may be split between
 /// two reads, so it remembers where the last one stopped.
 #[derive(Default)]
 pub struct OutputCleaner {
     partial: Vec<u8>,
     escape: Escape,
+    /// What came between `ESC [` and the letter that says what to do.
+    params: String,
     carriage_return: bool,
 }
 
@@ -287,12 +294,33 @@ impl OutputCleaner {
             (Escape::Osc | Escape::OscEscape, '\x1b') => Escape::OscEscape,
             (Escape::Osc | Escape::OscEscape, _) => Escape::Osc,
             (_, '\x1b') => Escape::Started,
-            (Escape::Started, '[') => Escape::Csi,
+            (Escape::Started, '[') => {
+                self.params.clear();
+                Escape::Csi
+            }
             (Escape::Started, ']' | 'P' | '_' | '^' | 'X') => Escape::Osc,
             (Escape::Started, ' '..='/') => Escape::OneMore,
             (Escape::Started | Escape::OneMore, _) => Escape::None,
+            (Escape::Csi, 'K' | 'J') => {
+                match (c, self.params.as_str()) {
+                    ('K', "" | "0" | "2") => {
+                        if std::mem::take(&mut self.carriage_return) {
+                            out.push('\r');
+                        }
+                        out.push(ERASE_LINE);
+                    }
+                    ('J', "2" | "3") => out.push(CLEAR_SCREEN),
+                    _ => {}
+                }
+                Escape::None
+            }
             (Escape::Csi, '@'..='~') => Escape::None,
-            (Escape::Csi, _) => Escape::Csi,
+            (Escape::Csi, _) => {
+                if self.params.len() < 32 {
+                    self.params.push(c);
+                }
+                Escape::Csi
+            }
             (Escape::None, _) => {
                 if c == '\r' {
                     // Wait for what follows: with a line feed it is just a normal line end.
@@ -314,7 +342,7 @@ impl OutputCleaner {
 /// Removes escape sequences and other control characters from `input`.
 pub fn strip_ansi_sequences(input: &str) -> String {
     let mut text = OutputCleaner::default().push(input.as_bytes());
-    text.retain(|c| !matches!(c, '\r' | '\x08'));
+    text.retain(|c| !matches!(c, '\r' | '\x08' | ERASE_LINE | CLEAR_SCREEN));
     text
 }
 
@@ -324,8 +352,8 @@ mod tests {
 
     #[test]
     fn output_split_anywhere_reads_the_same() {
-        let raw = "caf\u{e9} \x1b[31mred\x1b[0m\r\n\x1b]0;title\x07do\u{1f980}ne\r\n10%\r20%\x1b(B!".as_bytes();
-        let want = "caf\u{e9} red\ndo\u{1f980}ne\n10%\r20%!";
+        let raw = "caf\u{e9} \x1b[31mred\x1b[0m\r\n\x1b]0;title\x07do\u{1f980}ne\r\n10%\r\x1b[K20%\x1b(B!".as_bytes();
+        let want = "caf\u{e9} red\ndo\u{1f980}ne\n10%\r\x0b20%!";
         for cut in 0..=raw.len() {
             let mut c = OutputCleaner::default();
             let got = c.push(&raw[..cut]) + &c.push(&raw[cut..]);

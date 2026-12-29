@@ -1,37 +1,31 @@
-// src/ui/sidebar.rs — Collapsible sidebar with Places, Devices/Mounts, Network, Bookmarks,
-// Disk Usage meter, and a race-free adaptive multi-root async Directory Tree.
-use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+// src/ui/sidebar.rs — Places, devices, servers and bookmarks, or a folder tree
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 
-use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, GestureClick, Image, Label, Orientation, Popover, ProgressBar,
-    ScrolledWindow, Stack, ToggleButton,
+    gdk, gio, glib, Box as GtkBox, Button, DropTarget, GestureClick, Image, Label, Orientation, ProgressBar,
+    ScrolledWindow, Stack, ToggleButton, Widget,
 };
 
-use crate::config::folder_colors::{FolderColorStore, FOLDER_SWATCHES};
-use crate::config::{save_bookmarks, Bookmark, XdgPaths};
-use crate::fs::mounts::{unmount_path, MountInfo, MountKind};
-use crate::fs::scanner::{scan_directory_batched, ScanEvent};
+use crate::config::Bookmark;
+use crate::fs::mounts::{MountInfo, MountKind};
 use crate::fs::{format_bytes, DiskUsage};
-use crate::runtime::RuntimeHub;
-use crate::ui::{make_swatch_button, FolderIconCache};
-
-/// Unique key isolating nodes per root subtree so expanding/collapsing `/`
-/// never collides with or removes nodes belonging to `Home` or mount roots.
-pub type TreeKey = (usize, PathBuf);
+use crate::ui::clipboard::copy_text;
+use crate::ui::context::{special_folders, AppContext, AppEvent};
+use crate::ui::dialogs;
+use crate::ui::dnd::{drop_target, paths_of, Dest};
+use crate::ui::location::Location;
+use crate::ui::menu;
+use crate::ui::tree::FolderTree;
 
 #[derive(Debug, Clone)]
 pub enum SidebarAction {
-    Navigate(PathBuf),
-    OpenInNewTab(PathBuf),
-    CopyPath(PathBuf),
-    ConnectServer,
-    FolderColorsChanged,
+    Open(Location),
+    OpenInTab(Location),
+    OpenInWindow(Location),
+    Properties(PathBuf),
 }
 
 /// Selects the single contextual tree root for `target`:
@@ -75,1034 +69,482 @@ pub fn compute_tree_chain(roots: &[PathBuf], target: &Path) -> Option<(usize, Ve
     Some((root_idx, chain))
 }
 
+/// What a context menu was opened for.
 #[derive(Clone)]
-struct TreeNodeHandle {
-    row: GtkBox,
-    nav_btn: Button,
-    icon: Image,
-    chevron: Button,
-    children_box: GtkBox,
-    depth: i32,
-    is_root: bool,
-    base_icon: String,
-    loaded: Rc<Cell<bool>>,
-    loading: Rc<Cell<bool>>,
+struct MenuTarget {
+    location: Location,
+    bookmark: Option<usize>,
 }
 
-#[derive(Clone)]
 pub struct Sidebar {
     pub widget: GtkBox,
-    stack: Stack,
-    devices_box: GtkBox,
-    network_box: GtkBox,
-    bookmarks_box: GtkBox,
-    tree_scroll: ScrolledWindow,
-    tree_box: GtkBox,
-    disk_bar: ProgressBar,
-    disk_lbl: Label,
-    bookmarks: Rc<RefCell<Vec<Bookmark>>>,
-    place_buttons: Rc<RefCell<Vec<(PathBuf, Button)>>>,
-    tree_nodes: Rc<RefCell<HashMap<TreeKey, TreeNodeHandle>>>,
-    tree_roots: Rc<RefCell<Vec<(String, String, PathBuf)>>>,
-    active_tree_root: Rc<RefCell<Option<PathBuf>>>,
-    expanded_tree: Rc<RefCell<HashSet<TreeKey>>>,
-    current_active: Rc<RefCell<Option<PathBuf>>>,
-    tree_initialized: Rc<Cell<bool>>,
-    show_hidden: Rc<Cell<bool>>,
-    sync_gen: Rc<Cell<u64>>,
+    ctx: AppContext,
     on_action: Rc<dyn Fn(SidebarAction)>,
-    runtime: RuntimeHub,
-    xdg: XdgPaths,
-    folder_colors: FolderColorStore,
-    default_folder_color: Rc<RefCell<String>>,
-    icon_cache: FolderIconCache,
-    ctx_popover: Popover,
+    stack: Stack,
+    places: GtkBox,
+    devices: GtkBox,
+    network: GtkBox,
+    bookmarks: GtkBox,
+    disk_box: GtkBox,
+    disk_bar: ProgressBar,
+    disk_label: Label,
+    rows: RefCell<Vec<(Location, glib::WeakRef<Button>)>>,
+    active: RefCell<Location>,
+    menu_for: RefCell<Option<MenuTarget>>,
+    tree: Rc<FolderTree>,
 }
 
 impl Sidebar {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        bookmarks: Vec<Bookmark>,
-        initial_mode: &str,
-        initial_show_hidden: bool,
-        xdg: XdgPaths,
-        runtime: RuntimeHub,
-        folder_colors: FolderColorStore,
-        default_folder_color: Rc<RefCell<String>>,
-        icon_cache: FolderIconCache,
-        on_action: impl Fn(SidebarAction) + 'static,
-    ) -> Self {
+    pub fn new(ctx: &AppContext, mode: &str, show_hidden: bool, on_action: impl Fn(SidebarAction) + 'static) -> Rc<Self> {
         let on_action: Rc<dyn Fn(SidebarAction)> = Rc::new(on_action);
         let root = GtkBox::new(Orientation::Vertical, 4);
         root.add_css_class("thunder-sidebar");
-        root.set_hexpand(false);
-        root.set_width_request(220);
+        root.set_width_request(170);
 
-        let mode_bar = GtkBox::new(Orientation::Horizontal, 0);
-        mode_bar.add_css_class("linked");
-        mode_bar.set_margin_bottom(4);
-        let places_toggle = ToggleButton::with_label("Places");
-        let tree_toggle = ToggleButton::with_label("Tree");
+        let modes = GtkBox::new(Orientation::Horizontal, 0);
+        modes.add_css_class("linked");
+        modes.set_margin_bottom(4);
+        let toggle = |label: &str| {
+            let b = ToggleButton::with_label(label);
+            b.set_hexpand(true);
+            b.set_focus_on_click(false);
+            modes.append(&b);
+            b
+        };
+        let (places_toggle, tree_toggle) = (toggle("Places"), toggle("Tree"));
         tree_toggle.set_group(Some(&places_toggle));
-        places_toggle.set_hexpand(true);
-        tree_toggle.set_hexpand(true);
-        places_toggle.set_focus_on_click(false);
-        tree_toggle.set_focus_on_click(false);
-        let start_tree = initial_mode.eq_ignore_ascii_case("tree");
-        places_toggle.set_active(!start_tree);
-        tree_toggle.set_active(start_tree);
-        mode_bar.append(&places_toggle);
-        mode_bar.append(&tree_toggle);
-        root.append(&mode_bar);
+        root.append(&modes);
 
-        let stack = Stack::new();
-        stack.set_vexpand(true);
+        let column = || GtkBox::new(Orientation::Vertical, 1);
+        let (places, devices, network, bookmarks) = (column(), column(), column(), column());
+        let all = column();
+        let bookmarks_title = section_label("BOOKMARKS");
+        all.append(&section_label("PLACES"));
+        all.append(&places);
+        all.append(&section_label("DEVICES"));
+        all.append(&devices);
+        all.append(&section_label("NETWORK"));
+        all.append(&network);
+        all.append(&bookmarks_title);
+        all.append(&bookmarks);
+        let places_scroll =
+            ScrolledWindow::builder().vexpand(true).hscrollbar_policy(gtk4::PolicyType::Never).child(&all).build();
 
-        // Places view
-        let places_scroll = ScrolledWindow::new();
-        places_scroll.set_vexpand(true);
-        places_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-        let places_inner = GtkBox::new(Orientation::Vertical, 2);
-
-        places_inner.append(&section_label("PLACES"));
-
-        let mut static_places: Vec<(&str, &str, PathBuf)> = Vec::new();
-        if let Some(h) = dirs::home_dir() {
-            static_places.push(("Home", "user-home-symbolic", h));
-        }
-        if let Some(d) = dirs::desktop_dir() {
-            static_places.push(("Desktop", "user-desktop-symbolic", d));
-        }
-        if let Some(d) = dirs::document_dir() {
-            static_places.push(("Documents", "folder-documents-symbolic", d));
-        }
-        if let Some(d) = dirs::download_dir() {
-            static_places.push(("Downloads", "folder-download-symbolic", d));
-        }
-        if let Some(d) = dirs::picture_dir() {
-            static_places.push(("Pictures", "folder-pictures-symbolic", d));
-        }
-        static_places.push(("Trash", "user-trash-symbolic", xdg.trash_dir.join("files")));
-        static_places.push(("Root", "drive-harddisk-symbolic", PathBuf::from("/")));
-
-        let place_buttons: Rc<RefCell<Vec<(PathBuf, Button)>>> = Rc::new(RefCell::new(Vec::new()));
-        for (label, icon, path) in static_places {
-            let row = nav_row(label, icon, path.clone(), &on_action);
-            place_buttons.borrow_mut().push((path, row.clone()));
-            places_inner.append(&row);
-        }
-
-        places_inner.append(&section_label("DEVICES & MOUNTS"));
-        let devices_box = GtkBox::new(Orientation::Vertical, 2);
-        places_inner.append(&devices_box);
-
-        places_inner.append(&section_label("NETWORK"));
-        let network_box = GtkBox::new(Orientation::Vertical, 2);
-        places_inner.append(&network_box);
-
-        places_inner.append(&section_label("BOOKMARKS"));
-        let bookmarks_box = GtkBox::new(Orientation::Vertical, 2);
-        places_inner.append(&bookmarks_box);
-
-        places_scroll.set_child(Some(&places_inner));
-
-        // Adaptive multi-root Tree view
-        let tree_scroll = ScrolledWindow::new();
-        tree_scroll.set_vexpand(true);
-        tree_scroll.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Automatic);
-        let tree_box = GtkBox::new(Orientation::Vertical, 2);
-        tree_scroll.set_child(Some(&tree_box));
-
-        stack.add_named(&places_scroll, Some("places"));
-        stack.add_named(&tree_scroll, Some("tree"));
-        stack.set_visible_child_name(if start_tree { "tree" } else { "places" });
-        root.append(&stack);
-
-        // Disk Usage meter pinned to sidebar footer
         let disk_box = GtkBox::new(Orientation::Vertical, 4);
         disk_box.add_css_class("thunder-disk-box");
-        let disk_lbl = Label::new(Some("Disk: —"));
-        disk_lbl.set_xalign(0.0);
-        disk_lbl.add_css_class("dim-label");
+        let disk_label = Label::builder().xalign(0.0).css_classes(["dim-label"]).build();
         let disk_bar = ProgressBar::new();
         disk_bar.add_css_class("thunder-disk-bar");
-        disk_bar.set_fraction(0.0);
-        disk_box.append(&disk_lbl);
+        disk_box.append(&disk_label);
         disk_box.append(&disk_bar);
-        root.append(&disk_box);
 
-        let ctx_popover = Popover::new();
-        ctx_popover.set_parent(&root);
-        ctx_popover.set_has_arrow(false);
-
-        let initial_roots = Vec::new();
-
-        let sidebar = Self {
-            widget: root,
-            stack,
-            devices_box,
-            network_box,
-            bookmarks_box,
-            tree_scroll,
-            tree_box,
-            disk_bar,
-            disk_lbl,
-            bookmarks: Rc::new(RefCell::new(bookmarks)),
-            place_buttons,
-            tree_nodes: Rc::new(RefCell::new(HashMap::new())),
-            tree_roots: Rc::new(RefCell::new(initial_roots)),
-            active_tree_root: Rc::new(RefCell::new(None)),
-            expanded_tree: Rc::new(RefCell::new(HashSet::new())),
-            current_active: Rc::new(RefCell::new(None)),
-            tree_initialized: Rc::new(Cell::new(false)),
-            show_hidden: Rc::new(Cell::new(initial_show_hidden)),
-            sync_gen: Rc::new(Cell::new(0)),
-            on_action,
-            runtime,
-            xdg,
-            folder_colors,
-            default_folder_color,
-            icon_cache,
-            ctx_popover,
-        };
-
-        sidebar.rebuild_bookmarks();
-        sidebar.refresh_mounts();
-
-        if start_tree {
-            sidebar.tree_initialized.set(true);
-            let target = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-            sidebar.adapt_tree_to(&target);
-        }
-
-        {
-            let st = sidebar.stack.clone();
-            places_toggle.connect_toggled(move |b| {
-                if b.is_active() {
-                    st.set_visible_child_name("places");
+        let sidebar = Rc::new_cyclic(|weak: &std::rc::Weak<Self>| {
+            let weak = weak.clone();
+            let on_menu = Rc::new(move |w: &Widget, path: &Path, x: f64, y: f64| {
+                if let Some(s) = weak.upgrade() {
+                    s.show_menu(w, MenuTarget { location: Location::Dir(path.into()), bookmark: None }, x, y);
                 }
             });
-        }
-        {
-            let sb = sidebar.clone();
-            tree_toggle.connect_toggled(move |b| {
-                if b.is_active() {
-                    sb.stack.set_visible_child_name("tree");
-                    sb.tree_initialized.set(true);
-                    let target = sb
-                        .current_active
-                        .borrow()
-                        .clone()
-                        .or_else(dirs::home_dir)
-                        .unwrap_or_else(|| PathBuf::from("/"));
-                    sb.adapt_tree_to(&target);
-                }
-            });
-        }
+            let tree = FolderTree::new(ctx, show_hidden, on_action.clone(), on_menu);
+            let stack = Stack::builder().vexpand(true).build();
+            stack.add_named(&places_scroll, Some("places"));
+            stack.add_named(&tree.widget, Some("tree"));
+            Self {
+                widget: root,
+                ctx: ctx.clone(),
+                on_action,
+                stack,
+                places,
+                devices,
+                network,
+                bookmarks,
+                disk_box,
+                disk_bar,
+                disk_label,
+                rows: RefCell::default(),
+                active: RefCell::new(Location::Dir("/".into())),
+                menu_for: RefCell::default(),
+                tree,
+            }
+        });
+        sidebar.widget.append(&sidebar.stack);
+        sidebar.widget.append(&sidebar.disk_box);
+        sidebar.disk_box.set_visible(false);
 
+        let start = if mode.eq_ignore_ascii_case("tree") { &tree_toggle } else { &places_toggle };
+        start.set_active(true);
+        sidebar.stack.set_visible_child_name(if mode.eq_ignore_ascii_case("tree") { "tree" } else { "places" });
+        let weak = Rc::downgrade(&sidebar);
+        tree_toggle.connect_toggled(move |b| {
+            let Some(s) = weak.upgrade() else { return };
+            s.stack.set_visible_child_name(if b.is_active() { "tree" } else { "places" });
+            s.sync_tree();
+        });
+        bookmarks_title.add_controller(sidebar.bookmark_drop());
+        sidebar.add_menu_actions();
+        sidebar.fill_places();
+        sidebar.fill_devices();
+        sidebar.fill_bookmarks();
         sidebar
     }
 
-    pub fn mode(&self) -> String {
-        self.stack
-            .visible_child_name()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "places".into())
+    pub fn mode(&self) -> &'static str {
+        if self.tree_shown() { "tree" } else { "places" }
     }
 
-    /// Re-applies colored folder icons to all visible tree nodes in place without collapsing.
-    pub fn refresh_folder_icons(&self) {
-        let def_col = self.default_folder_color.borrow().clone();
-        for ((_, path), handle) in self.tree_nodes.borrow().iter() {
-            if handle.is_root {
-                continue;
-            }
-            if let Some(sw) = self.folder_colors.effective_swatch(path, &def_col) {
-                let tex = self.icon_cache.get_or_render(sw, 24);
-                handle.icon.set_paintable(Some(&tex));
-            } else {
-                handle.icon.set_icon_name(Some(&handle.base_icon));
-            }
-        }
-        self.rebuild_bookmarks();
+    fn tree_shown(&self) -> bool {
+        self.stack.visible_child_name().is_some_and(|n| n == "tree")
     }
 
     pub fn set_show_hidden(&self, show: bool) {
-        if self.show_hidden.get() == show {
-            return;
+        self.tree.set_show_hidden(show);
+    }
+
+    /// Marks the location shown in the window.
+    pub fn set_active(&self, location: &Location) {
+        self.active.replace(location.clone());
+        self.mark_active();
+        self.sync_tree();
+    }
+
+    fn sync_tree(&self) {
+        if self.tree_shown() {
+            let active = self.active.borrow().clone();
+            let folder = (active != Location::Trash).then(|| active.nearest_folder());
+            self.tree.set_active(folder.as_deref());
         }
-        self.show_hidden.set(show);
-        if self.tree_initialized.get() {
-            let prev_expanded = self.expanded_tree.borrow().clone();
-            self.rebuild_tree_roots();
-            if let Some(active) = self.current_active.borrow().clone() {
-                self.adapt_tree_to(&active);
-            } else if let Some((rid, path)) = prev_expanded.into_iter().next() {
-                let _ = rid;
-                self.adapt_tree_to(&path);
+    }
+
+    fn mark_active(&self) {
+        let active = self.active.borrow();
+        self.rows.borrow_mut().retain(|(l, b)| {
+            let Some(b) = b.upgrade().filter(|b| b.root().is_some() || b.parent().is_some()) else { return false };
+            if *l == *active {
+                b.add_css_class("thunder-sidebar-active");
+            } else {
+                b.remove_css_class("thunder-sidebar-active");
             }
-        }
+            true
+        });
     }
 
     pub fn update_disk_usage(&self, usage: Option<DiskUsage>) {
+        self.disk_box.set_visible(usage.is_some());
         if let Some(du) = usage {
-            let used = du.total_bytes.saturating_sub(du.available_bytes);
-            let frac = if du.total_bytes > 0 {
-                (used as f64 / du.total_bytes as f64).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            self.disk_bar.set_fraction(frac);
-            self.disk_lbl.set_text(&format!(
-                "{} free of {}",
-                format_bytes(du.available_bytes),
-                format_bytes(du.total_bytes)
-            ));
-        } else {
-            self.disk_bar.set_fraction(0.0);
-            self.disk_lbl.set_text("Disk: —");
+            let used = du.total_bytes.saturating_sub(du.free_bytes);
+            self.disk_bar.set_fraction((used as f64 / du.total_bytes.max(1) as f64).clamp(0.0, 1.0));
+            let text = format!("{} free of {}", format_bytes(du.available_bytes), format_bytes(du.total_bytes));
+            self.disk_label.set_text(&text);
         }
     }
 
-    /// Highlights the active directory in Places and adaptively expands, highlights,
-    /// and scrolls to it in the Tree view.
-    pub fn sync_active_path(&self, target: &Path) {
-        *self.current_active.borrow_mut() = Some(target.to_path_buf());
-
-        for (p, btn) in self.place_buttons.borrow().iter() {
-            if p == target {
-                btn.add_css_class("thunder-sidebar-active");
-            } else {
-                btn.remove_css_class("thunder-sidebar-active");
+    pub fn app_event(self: &Rc<Self>, evt: &AppEvent) {
+        match evt {
+            AppEvent::Bookmarks => self.fill_bookmarks(),
+            AppEvent::Devices => self.fill_devices(),
+            AppEvent::FolderColors => {
+                self.fill_places();
+                self.fill_bookmarks();
             }
+            _ => {}
         }
+        self.tree.app_event(evt);
+    }
 
-        if self.tree_initialized.get() {
-            self.adapt_tree_to(target);
+    /// The items of a folder that is on screen have changed.
+    pub fn dir_changed(&self, dir: &Path) {
+        if self.tree_shown() {
+            self.tree.dir_changed(dir);
         }
     }
 
-    pub fn add_bookmark(&self, path: &Path) {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/".into());
-        {
-            let mut list = self.bookmarks.borrow_mut();
-            if list.iter().any(|b| b.path == path) {
-                return;
+    // -- Rows -----------------------------------------------------------------------------------
+
+    /// A row that leads somewhere, with everything that can be done with it.
+    fn row(self: &Rc<Self>, label: &str, icon: Image, location: Location, bookmark: Option<usize>) -> Button {
+        let row = plain_row(label, &icon);
+        let weak = Rc::downgrade(self);
+        let to = location.clone();
+        row.connect_clicked(move |_| {
+            if let Some(s) = weak.upgrade() {
+                (s.on_action)(SidebarAction::Open(to.clone()));
             }
-            list.push(Bookmark {
-                name,
-                path: path.to_path_buf(),
-            });
-            let _ = save_bookmarks(&self.xdg, &list);
-        }
-        self.rebuild_bookmarks();
-    }
-
-    pub fn rebuild_bookmarks(&self) {
-        clear_box(&self.bookmarks_box);
-        let list = self.bookmarks.borrow().clone();
-        if list.is_empty() {
-            let empty = Label::new(Some("No bookmarks yet"));
-            empty.set_xalign(0.0);
-            empty.set_margin_start(8);
-            empty.set_opacity(0.5);
-            self.bookmarks_box.append(&empty);
-            return;
-        }
-        for bm in list {
-            let row = GtkBox::new(Orientation::Horizontal, 4);
-            let nav = nav_row(&bm.name, "user-bookmarks-symbolic", bm.path.clone(), &self.on_action);
-            nav.set_hexpand(true);
-            let rm = Button::from_icon_name("window-close-symbolic");
-            rm.set_has_frame(false);
-            rm.set_tooltip_text(Some("Remove bookmark"));
-            let sb = self.clone();
-            let path_rm = bm.path.clone();
-            rm.connect_clicked(move |_| {
-                {
-                    let mut list = sb.bookmarks.borrow_mut();
-                    list.retain(|b| b.path != path_rm);
-                    let _ = save_bookmarks(&sb.xdg, &list);
-                }
-                sb.rebuild_bookmarks();
-            });
-            row.append(&nav);
-            row.append(&rm);
-            self.bookmarks_box.append(&row);
-        }
-    }
-
-    pub fn refresh_mounts(&self) {
-        let (tx, rx) = async_channel::bounded(1);
-        self.runtime.mounts.refresh_detached(tx);
-        let (rtx, rrx) = async_channel::bounded(1);
-        self.runtime.spawn(async move {
-            let _ = rtx
-                .send(crate::fs::mounts::list_unmounted_removable().await)
-                .await;
         });
-        let sb = self.clone();
-        glib::spawn_future_local(async move {
-            let mounts = rx.recv().await.unwrap_or_default();
-            let unmounted = rrx.recv().await.unwrap_or_default();
-            sb.populate_mounts(mounts, unmounted);
+        let click = GestureClick::builder().button(0).propagation_phase(gtk4::PropagationPhase::Capture).build();
+        let weak = Rc::downgrade(self);
+        let to = location.clone();
+        click.connect_pressed(move |g, _, x, y| {
+            let (Some(s), Some(w)) = (weak.upgrade(), g.widget()) else { return };
+            let ctrl = g.current_event_state().contains(gdk::ModifierType::CONTROL_MASK);
+            match g.current_button() {
+                gdk::BUTTON_SECONDARY => s.show_menu(&w, MenuTarget { location: to.clone(), bookmark }, x, y),
+                gdk::BUTTON_MIDDLE => (s.on_action)(SidebarAction::OpenInTab(to.clone())),
+                gdk::BUTTON_PRIMARY if ctrl => (s.on_action)(SidebarAction::OpenInTab(to.clone())),
+                _ => return,
+            }
+            g.set_state(gtk4::EventSequenceState::Claimed);
         });
+        row.add_controller(click);
+        let to = location.clone();
+        row.add_controller(drop_target(&self.ctx, move |_, _, _| match &to {
+            Location::Dir(p) => Some(Dest::Folder(p.clone())),
+            Location::Trash => Some(Dest::Trash),
+            _ => None,
+        }));
+        self.rows.borrow_mut().push((location, row.downgrade()));
+        row
     }
 
-    fn populate_mounts(
-        &self,
-        mounts: Vec<MountInfo>,
-        unmounted: Vec<crate::fs::mounts::RemovableDevice>,
-    ) {
-        clear_box(&self.devices_box);
-        clear_box(&self.network_box);
+    fn folder_image(&self, path: &Path) -> Image {
+        let image = Image::builder().pixel_size(16).build();
+        self.ctx.set_folder_icon(&image, path, 32);
+        image
+    }
 
-        let mut extra_tree_roots: Vec<(String, String, PathBuf)> = Vec::new();
-        let mut net_count = 0usize;
-
-        for m in mounts {
-            let icon = match m.kind {
-                MountKind::Local => "drive-harddisk-symbolic",
-                MountKind::Removable => "drive-removable-media-symbolic",
-                MountKind::Network => "network-server-symbolic",
+    fn fill_places(self: &Rc<Self>) {
+        clear(&self.places);
+        if let Some(home) = dirs::home_dir() {
+            self.places.append(&self.row("Home", Image::from_icon_name("user-home-symbolic"), Location::Dir(home), None));
+        }
+        for (label, icon, path) in special_folders() {
+            // These two are rarely wanted here; they can be bookmarked.
+            if matches!(label, "Templates" | "Public") || !path.is_dir() {
+                continue;
+            }
+            let image = match self.ctx.folder_texture(&path, 32) {
+                Some(_) => self.folder_image(&path),
+                None => Image::from_icon_name(&format!("{icon}-symbolic")),
             };
-            if m.kind != MountKind::Local {
-                extra_tree_roots.push((m.label.clone(), icon.into(), m.mount_point.clone()));
-            }
-
-            let row = GtkBox::new(Orientation::Horizontal, 4);
-            let btn = nav_row(&m.label, icon, m.mount_point.clone(), &self.on_action);
-            btn.set_hexpand(true);
-            btn.set_tooltip_text(Some(&format!("{} ({})", m.mount_point.display(), m.fs_type)));
-            row.append(&btn);
-
-            if m.is_ejectable {
-                let eject = Button::from_icon_name("media-eject-symbolic");
-                eject.set_has_frame(false);
-                eject.set_tooltip_text(Some("Unmount"));
-                let mp = m.mount_point.clone();
-                let sb = self.clone();
-                eject.connect_clicked(move |_| {
-                    let mp_bg = mp.clone();
-                    let sb_ui = sb.clone();
-                    let (tx, rx) = async_channel::bounded(1);
-                    sb.runtime.spawn(async move {
-                        let res = unmount_path(mp_bg).await;
-                        let _ = tx.send(res).await;
-                    });
-                    glib::spawn_future_local(async move {
-                        let _ = rx.recv().await;
-                        sb_ui.refresh_mounts();
-                    });
-                });
-                row.append(&eject);
-            }
-
-            if m.kind == MountKind::Network {
-                self.network_box.append(&row);
-                net_count += 1;
-            } else {
-                self.devices_box.append(&row);
-            }
+            self.places.append(&self.row(label, image, Location::Dir(path), None));
         }
+        self.places.append(&self.row("Trash", Image::from_icon_name("user-trash-symbolic"), Location::Trash, None));
+        self.mark_active();
+    }
 
-        if net_count == 0 {
-            let empty = Label::new(Some("No active network mounts"));
-            empty.set_xalign(0.0);
-            empty.set_margin_start(8);
-            empty.set_opacity(0.5);
-            self.network_box.append(&empty);
+    fn fill_devices(self: &Rc<Self>) {
+        clear(&self.devices);
+        clear(&self.network);
+        let disk = Image::from_icon_name("drive-harddisk-symbolic");
+        self.devices.append(&self.row("File System", disk, Location::Dir("/".into()), None));
+        for m in self.ctx.devices.mounts.borrow().iter().filter(|m| m.mount_point != Path::new("/")) {
+            let list = if m.kind == MountKind::Network { &self.network } else { &self.devices };
+            list.append(&self.mount_row(m));
         }
-
-        // One-click Connect to Server (GVfs: sftp://, smb://, nfs://, ftp://, mtp://)
-        let conn_btn = Button::new();
-        conn_btn.set_has_frame(false);
-        conn_btn.set_focus_on_click(false);
-        conn_btn.set_cursor_from_name(Some("pointer"));
-        conn_btn.add_css_class("thunder-sidebar-row");
-        let crow = GtkBox::new(Orientation::Horizontal, 8);
-        crow.set_halign(Align::Start);
-        crow.append(&Image::from_icon_name("list-add-symbolic"));
-        crow.append(&Label::new(Some("Connect to Server…")));
-        conn_btn.set_child(Some(&crow));
-        {
-            let act = self.on_action.clone();
-            conn_btn.connect_clicked(move |_| act(SidebarAction::ConnectServer));
-        }
-        self.network_box.append(&conn_btn);
-
-        // Unmounted removable USB drives with one-click udisksctl mount
-        for dev in unmounted {
-            let row = GtkBox::new(Orientation::Horizontal, 4);
-            let btn = Button::new();
-            btn.set_has_frame(false);
-            btn.set_focus_on_click(false);
-            btn.set_cursor_from_name(Some("pointer"));
-            btn.set_hexpand(true);
-            btn.add_css_class("thunder-sidebar-row");
-            let b_inner = GtkBox::new(Orientation::Horizontal, 8);
-            b_inner.set_halign(Align::Start);
-            b_inner.append(&Image::from_icon_name("drive-removable-media-symbolic"));
-            let label_txt = if dev.size.is_empty() {
-                dev.label.clone()
-            } else {
-                format!("{} ({})", dev.label, dev.size)
-            };
-            let lbl = Label::new(Some(&label_txt));
-            lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            b_inner.append(&lbl);
-            btn.set_child(Some(&b_inner));
-            btn.set_tooltip_text(Some(&format!("Click to mount {}", dev.dev_path)));
-
-            let sb = self.clone();
-            let dev_path = dev.dev_path.clone();
-            btn.connect_clicked(move |_| {
-                let dp = dev_path.clone();
-                let (tx, rx) = async_channel::bounded(1);
-                sb.runtime.spawn(async move {
-                    let _ = tx
-                        .send(crate::fs::mounts::udisks_mount_device(&dp).await)
-                        .await;
-                });
-                let sb_ui = sb.clone();
-                glib::spawn_future_local(async move {
-                    if let Ok(Ok(Some(mp))) = rx.recv().await {
-                        (sb_ui.on_action)(SidebarAction::Navigate(mp));
-                    }
-                    sb_ui.refresh_mounts();
-                });
+        for dev in self.ctx.devices.unmounted.borrow().iter() {
+            let label = if dev.size.is_empty() { dev.label.clone() } else { format!("{} ({})", dev.label, dev.size) };
+            let row = plain_row(&label, &Image::from_icon_name("drive-removable-media-symbolic"));
+            row.add_css_class("dim-label");
+            row.set_tooltip_text(Some("Click to mount and open it"));
+            let (weak, dev) = (Rc::downgrade(self), dev.clone());
+            row.connect_clicked(move |b| {
+                b.set_sensitive(false);
+                let Some(s) = weak.upgrade() else { return };
+                let act = s.on_action.clone();
+                s.ctx.mount_device(&dev, move |folder| act(SidebarAction::Open(Location::Dir(folder))));
             });
-            row.append(&btn);
-            self.devices_box.append(&row);
+            self.devices.append(&row);
         }
-        let _ = extra_tree_roots;
+        for volume in self.ctx.devices.volumes.borrow().iter() {
+            let row = plain_row(&volume.name(), &Image::from_gicon(&volume.symbolic_icon()));
+            row.add_css_class("dim-label");
+            row.set_tooltip_text(Some("Click to connect and open it"));
+            let (weak, volume) = (Rc::downgrade(self), volume.clone());
+            row.connect_clicked(move |b| {
+                b.set_sensitive(false);
+                let Some(s) = weak.upgrade() else { return };
+                let act = s.on_action.clone();
+                s.ctx.mount_volume(&volume, move |folder| act(SidebarAction::Open(Location::Dir(folder))));
+            });
+            self.devices.append(&row);
+        }
+        let connect = plain_row("Connect to Server…", &Image::from_icon_name("list-add-symbolic"));
+        connect.set_action_name(Some("win.connect-server"));
+        self.network.append(&connect);
+        self.mark_active();
     }
 
-    /// Rebuilds the tree with the single contextual root for the current active path.
-    pub fn rebuild_tree_roots(&self) {
-        self.tree_initialized.set(true);
-        self.sync_gen.set(self.sync_gen.get().wrapping_add(1));
-        clear_box(&self.tree_box);
-        self.tree_nodes.borrow_mut().clear();
-        self.expanded_tree.borrow_mut().clear();
-        *self.active_tree_root.borrow_mut() = None;
-
-        let target = self
-            .current_active
-            .borrow()
-            .clone()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let home = dirs::home_dir();
-        let (label, icon, root_path) = select_adaptive_tree_root(&target, home.as_deref());
-        *self.tree_roots.borrow_mut() = vec![(label.clone(), icon.into(), root_path.clone())];
-        *self.active_tree_root.borrow_mut() = Some(root_path.clone());
-        self.append_tree_node(0, &self.tree_box, root_path, &label, icon, 0, true);
-    }
-
-    /// Ensures the tree shows ONLY the contextual root (`Home` if inside home,
-    /// `/` if outside), expands every ancestor down to and including `target`,
-    /// preserves hidden ancestor segments, highlights the active row, and scrolls into view.
-    fn adapt_tree_to(&self, target: &Path) {
-        let home = dirs::home_dir();
-        let (root_label, root_icon, desired_root) = select_adaptive_tree_root(target, home.as_deref());
-
-        let root_changed = self.active_tree_root.borrow().as_ref() != Some(&desired_root);
-        if root_changed {
-            self.sync_gen.set(self.sync_gen.get().wrapping_add(1));
-            clear_box(&self.tree_box);
-            self.tree_nodes.borrow_mut().clear();
-            self.expanded_tree.borrow_mut().clear();
-            *self.tree_roots.borrow_mut() =
-                vec![(root_label.clone(), root_icon.into(), desired_root.clone())];
-            *self.active_tree_root.borrow_mut() = Some(desired_root.clone());
-            self.append_tree_node(0, &self.tree_box, desired_root.clone(), &root_label, root_icon, 0, true);
-        }
-
-        let my_gen = self.sync_gen.get().wrapping_add(1);
-        self.sync_gen.set(my_gen);
-
-        let root_paths = vec![desired_root];
-        let Some((root_id, chain)) = compute_tree_chain(&root_paths, target) else {
-            return;
+    fn mount_row(self: &Rc<Self>, m: &MountInfo) -> GtkBox {
+        let icon = match m.kind {
+            MountKind::Local => "drive-harddisk-symbolic",
+            MountKind::Removable => "drive-removable-media-symbolic",
+            MountKind::Network => "network-server-symbolic",
         };
-
-        // Clear existing highlight before adapting
-        for node in self.tree_nodes.borrow().values() {
-            node.nav_btn.remove_css_class("thunder-sidebar-active");
-        }
-
-        let sb = self.clone();
-        let target_key = (root_id, target.to_path_buf());
-        glib::spawn_future_local(async move {
-            for (idx, ancestor) in chain.iter().enumerate() {
-                if sb.sync_gen.get() != my_gen {
-                    return; // Superseded by a newer navigation
-                }
-                let key = (root_id, ancestor.clone());
-                let Some(handle) = sb.tree_nodes.borrow().get(&key).cloned() else {
-                    break;
-                };
-
-                let required_child = chain.get(idx + 1).cloned();
-                let is_last = required_child.is_none();
-
-                // Always expand ancestors; also ensure the active folder itself shows children.
-                let needs_load = !handle.loaded.get()
-                    || required_child
-                        .as_ref()
-                        .map(|rc| !sb.tree_nodes.borrow().contains_key(&(root_id, rc.clone())))
-                        .unwrap_or(false);
-
-                if needs_load {
-                    sb.load_and_expand_node(key.clone(), handle.clone(), required_child)
-                        .await;
-                } else if !sb.expanded_tree.borrow().contains(&key) {
-                    sb.expanded_tree.borrow_mut().insert(key.clone());
-                    handle.chevron.set_icon_name("pan-down-symbolic");
-                    handle.children_box.set_visible(true);
-                }
-
-                if sb.sync_gen.get() != my_gen {
-                    return;
-                }
-                if is_last {
-                    handle.nav_btn.add_css_class("thunder-sidebar-active");
-                    sb.scroll_row_into_view(&handle.row);
-                    break;
-                }
-            }
-
-            if sb.sync_gen.get() == my_gen {
-                if let Some(h) = sb.tree_nodes.borrow().get(&target_key).cloned() {
-                    h.nav_btn.add_css_class("thunder-sidebar-active");
-                    sb.scroll_row_into_view(&h.row);
-                }
-            }
-        });
-    }
-
-    fn scroll_row_into_view(&self, row: &GtkBox) {
-        let row_c = row.clone();
-        let tree_box = self.tree_box.clone();
-        let vadj = self.tree_scroll.vadjustment();
-        glib::idle_add_local_once(move || {
-            if let Some(bounds) = row_c.compute_bounds(&tree_box) {
-                let top = bounds.y() as f64;
-                let bottom = top + bounds.height() as f64;
-                let view_top = vadj.value();
-                let page = vadj.page_size();
-                if page <= 0.0 {
-                    return;
-                }
-                if top < view_top {
-                    vadj.set_value(top.max(0.0));
-                } else if bottom > view_top + page {
-                    vadj.set_value((bottom - page + 12.0).max(0.0));
-                }
-            }
-        });
-    }
-
-    async fn load_and_expand_node(
-        &self,
-        key: TreeKey,
-        handle: TreeNodeHandle,
-        required_child: Option<PathBuf>,
-    ) {
-        // Prevent duplicate concurrent scans for the same node
-        if handle.loading.get() {
-            return;
-        }
-        handle.loading.set(true);
-
-        let (root_id, node_path) = key.clone();
-        self.expanded_tree.borrow_mut().insert(key.clone());
-        handle.chevron.set_icon_name("pan-down-symbolic");
-        handle.children_box.set_visible(true);
-
-        let (tx, rx) = async_channel::unbounded();
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let timeout = self
-            .runtime
-            .mounts
-            .is_remote_path(&node_path)
-            .then_some(self.runtime.remote_timeout);
-        let scan_hidden = self.show_hidden.get();
-        let scan_path = node_path.clone();
-
-        self.runtime.spawn(async move {
-            scan_directory_batched(scan_path, scan_hidden, timeout, cancel, tx).await;
-        });
-
-        let mut dirs = Vec::new();
-        while let Ok(evt) = rx.recv().await {
-            match evt {
-                ScanEvent::Batch(batch) => {
-                    for e in batch {
-                        if e.is_dir {
-                            dirs.push(e.path);
-                        }
-                    }
-                }
-                ScanEvent::Done { .. } | ScanEvent::Error(_) => break,
-            }
-        }
-
-        // Ensure hidden ancestor on the active navigation chain appears even if hidden files are off
-        if let Some(req) = required_child {
-            if !dirs.iter().any(|p| p == &req) {
-                dirs.push(req);
-            }
-        }
-
-        dirs.sort_by_key(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
-                .unwrap_or_default()
-        });
-        dirs.truncate(250);
-
-        // Clear old descendant entries scoped strictly to this `root_id`
-        {
-            let mut map = self.tree_nodes.borrow_mut();
-            map.retain(|(rid, p), _| {
-                *rid != root_id || p == &node_path || !p.starts_with(&node_path)
-            });
-        }
-        clear_box(&handle.children_box);
-
-        for d in dirs {
-            let name = d
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "/".into());
-            self.append_tree_node(
-                root_id,
-                &handle.children_box,
-                d,
-                &name,
-                "folder-symbolic",
-                handle.depth + 1,
-                false,
-            );
-        }
-
-        handle.loaded.set(true);
-        handle.loading.set(false);
-    }
-
-    fn collapse_node(&self, key: &TreeKey, handle: &TreeNodeHandle) {
-        let (root_id, node_path) = key;
-        self.expanded_tree
-            .borrow_mut()
-            .retain(|(rid, p)| *rid != *root_id || !p.starts_with(node_path));
-        handle.chevron.set_icon_name("pan-end-symbolic");
-        handle.loaded.set(false);
-        handle.loading.set(false);
-
-        let mut map = self.tree_nodes.borrow_mut();
-        map.retain(|(rid, p), _| {
-            *rid != *root_id || p == node_path || !p.starts_with(node_path)
-        });
-        drop(map);
-
-        clear_box(&handle.children_box);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn append_tree_node(
-        &self,
-        root_id: usize,
-        container: &GtkBox,
-        path: PathBuf,
-        label_text: &str,
-        icon_name: &str,
-        depth: i32,
-        is_root: bool,
-    ) {
-        let key: TreeKey = (root_id, path.clone());
-        let node_box = GtkBox::new(Orientation::Vertical, 1);
         let row = GtkBox::new(Orientation::Horizontal, 2);
-        row.set_margin_start(depth * 14);
-
-        let chevron = Button::from_icon_name("pan-end-symbolic");
-        chevron.set_has_frame(false);
-        chevron.set_focus_on_click(false);
-        chevron.set_cursor_from_name(Some("pointer"));
-        chevron.add_css_class("thunder-tree-chevron");
-
-        let nav_btn = Button::new();
-        nav_btn.set_has_frame(false);
-        nav_btn.set_focus_on_click(false);
-        nav_btn.set_cursor_from_name(Some("pointer"));
-        nav_btn.set_hexpand(true);
-        nav_btn.add_css_class("thunder-sidebar-row");
-        if is_root {
-            nav_btn.add_css_class("thunder-tree-root");
-        }
-        if self.current_active.borrow().as_deref() == Some(path.as_path()) {
-            nav_btn.add_css_class("thunder-sidebar-active");
-        }
-
-        let content = GtkBox::new(Orientation::Horizontal, 7);
-        content.set_halign(Align::Start);
-        let icon = Image::new();
-        icon.set_pixel_size(18);
-        let def_col = self.default_folder_color.borrow().clone();
-        if !is_root {
-            if let Some(sw) = self.folder_colors.effective_swatch(&path, &def_col) {
-                let tex = self.icon_cache.get_or_render(sw, 24);
-                icon.set_paintable(Some(&tex));
-            } else {
-                icon.set_icon_name(Some(icon_name));
-            }
-        } else {
-            icon.set_icon_name(Some(icon_name));
-        }
-        let lbl = Label::new(Some(label_text));
-        lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        lbl.set_xalign(0.0);
-        content.append(&icon);
-        content.append(&lbl);
-        nav_btn.set_child(Some(&content));
-
-        row.append(&chevron);
-        row.append(&nav_btn);
-        node_box.append(&row);
-
-        let children_box = GtkBox::new(Orientation::Vertical, 1);
-        node_box.append(&children_box);
-        container.append(&node_box);
-
-        let handle = TreeNodeHandle {
-            row,
-            nav_btn: nav_btn.clone(),
-            icon,
-            chevron: chevron.clone(),
-            children_box,
-            depth,
-            is_root,
-            base_icon: icon_name.to_string(),
-            loaded: Rc::new(Cell::new(false)),
-            loading: Rc::new(Cell::new(false)),
-        };
-        self.tree_nodes.borrow_mut().insert(key.clone(), handle.clone());
-
-        // Clicking the folder row navigates; `sync_active_path -> adapt_tree_to` handles expansion cleanly
-        {
-            let sb = self.clone();
-            let target = path.clone();
-            nav_btn.connect_clicked(move |_| {
-                (sb.on_action)(SidebarAction::Navigate(target.clone()));
+        let place = self.row(&m.label, Image::from_icon_name(icon), Location::Dir(m.mount_point.clone()), None);
+        place.set_hexpand(true);
+        place.set_tooltip_text(Some(&format!("{} ({})", m.mount_point.display(), m.fs_type)));
+        row.append(&place);
+        if m.is_ejectable {
+            let eject = Button::builder().icon_name("media-eject-symbolic").has_frame(false).tooltip_text("Unmount").build();
+            let (ctx, path) = (self.ctx.clone(), m.mount_point.clone());
+            eject.connect_clicked(move |b| {
+                b.set_sensitive(false);
+                ctx.unmount(&path);
             });
+            row.append(&eject);
         }
+        row
+    }
 
-        // Right-click context menu on tree rows
-        let rclick = GestureClick::new();
-        rclick.set_button(3);
-        {
-            let sb = self.clone();
-            let p_rc = path.clone();
-            let btn_rc = nav_btn.clone();
-            rclick.connect_pressed(move |_, _, x, y| {
-                sb.show_tree_context_menu(&btn_rc, &p_rc, x as i32, y as i32);
-            });
+    fn fill_bookmarks(self: &Rc<Self>) {
+        clear(&self.bookmarks);
+        let list = self.ctx.bookmarks.borrow();
+        for (i, b) in list.iter().enumerate() {
+            let row = self.row(&b.name, self.folder_image(&b.path), Location::from_path(&b.path, self.ctx.home_trash()), Some(i));
+            row.set_tooltip_text(Some(&b.path.to_string_lossy()));
+            self.bookmarks.append(&row);
         }
-        nav_btn.add_controller(rclick);
+        if list.is_empty() {
+            let empty = Label::builder().label("Drop folders on the title above").xalign(0.0).margin_start(8).wrap(true).build();
+            empty.add_css_class("dim-label");
+            self.bookmarks.append(&empty);
+        }
+        drop(list);
+        self.mark_active();
+    }
 
-        // Clicking the chevron toggles expand/collapse strictly inside this root_id
-        {
-            let sb = self.clone();
-            let k = key;
-            let h = handle;
-            chevron.connect_clicked(move |_| {
-                if sb.expanded_tree.borrow().contains(&k) {
-                    sb.collapse_node(&k, &h);
-                } else {
-                    let sb_async = sb.clone();
-                    let k_c = k.clone();
-                    let h_c = h.clone();
-                    glib::spawn_future_local(async move {
-                        sb_async.load_and_expand_node(k_c, h_c, None).await;
-                    });
+    /// Folders dropped on the title become bookmarks.
+    fn bookmark_drop(&self) -> DropTarget {
+        let target = DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY | gdk::DragAction::MOVE);
+        let ctx = self.ctx.clone();
+        target.connect_drop(move |_, value, _, _| {
+            let Ok(files) = value.get::<gdk::FileList>() else { return false };
+            let (ctx, paths) = (ctx.clone(), paths_of(&files));
+            glib::spawn_future_local(async move {
+                let dirs = ctx.blocking(move || paths.into_iter().filter(|p| p.is_dir()).collect::<Vec<_>>()).await;
+                for d in dirs.unwrap_or_default() {
+                    ctx.add_bookmark(&d);
                 }
             });
-        }
+            true
+        });
+        target
     }
 
-    fn show_tree_context_menu(&self, anchor: &impl IsA<gtk4::Widget>, path: &Path, x: i32, y: i32) {
-        let menu = GtkBox::new(Orientation::Vertical, 2);
-        menu.set_margin_start(4);
-        menu.set_margin_end(4);
-        menu.set_margin_top(4);
-        menu.set_margin_bottom(4);
+    // -- Context menu ---------------------------------------------------------------------------
 
-        let pop = self.ctx_popover.clone();
-        let add = |label: &str, cb: Box<dyn Fn()>| {
-            let b = Button::with_label(label);
-            b.set_has_frame(false);
-            if let Some(l) = b.child().and_downcast::<Label>() {
-                l.set_xalign(0.0);
-            }
-            let pop_c = pop.clone();
-            b.connect_clicked(move |_| {
-                pop_c.popdown();
-                cb();
-            });
-            menu.append(&b);
+    fn show_menu(&self, at: &Widget, target: MenuTarget, x: f64, y: f64) {
+        let menu = gio::Menu::new();
+        let section = |items: &[(&str, &str)]| {
+            let s = gio::Menu::new();
+            items.iter().for_each(|(label, action)| s.append(Some(label), Some(action)));
+            menu.append_section(None, &s);
+            s
         };
-
-        let p1 = path.to_path_buf();
-        let act1 = self.on_action.clone();
-        add("Open", Box::new(move || act1(SidebarAction::Navigate(p1.clone()))));
-
-        let p2 = path.to_path_buf();
-        let act2 = self.on_action.clone();
-        add(
-            "Open in New Tab",
-            Box::new(move || act2(SidebarAction::OpenInNewTab(p2.clone()))),
-        );
-
-        let p3 = path.to_path_buf();
-        let sb_bm = self.clone();
-        add(
-            "Bookmark Folder",
-            Box::new(move || sb_bm.add_bookmark(&p3)),
-        );
-
-        let p4 = path.to_path_buf();
-        let act4 = self.on_action.clone();
-        add(
-            "Copy Path",
-            Box::new(move || act4(SidebarAction::CopyPath(p4.clone()))),
-        );
-
-        // Folder Color swatch strip
-        menu.append(&gtk4::Separator::new(Orientation::Horizontal));
-        let col_lbl = Label::new(Some("FOLDER COLOR"));
-        col_lbl.set_xalign(0.0);
-        col_lbl.add_css_class("thunder-popover-section");
-        col_lbl.set_margin_start(6);
-        menu.append(&col_lbl);
-
-        let swatch_row = GtkBox::new(Orientation::Horizontal, 5);
-        swatch_row.set_margin_start(6);
-        swatch_row.set_margin_end(6);
-        swatch_row.set_margin_bottom(4);
-        let current_tag = self.folder_colors.get(path);
-        for sw in FOLDER_SWATCHES {
-            let is_active = current_tag.as_deref() == Some(sw.id);
-            let b = make_swatch_button(sw.id, sw.label, sw.tab_rgb, is_active, &self.icon_cache);
-            let fc = self.folder_colors.clone();
-            let rt = self.runtime.clone();
-            let target = path.to_path_buf();
-            let pop_c = self.ctx_popover.clone();
-            let act_c = self.on_action.clone();
-            let sw_id = sw.id;
-            b.connect_clicked(move |_| {
-                fc.set_many(&[target.clone()], Some(sw_id), &rt);
-                pop_c.popdown();
-                act_c(SidebarAction::FolderColorsChanged);
-            });
-            swatch_row.append(&b);
+        section(&[("Open in New Tab", "side.open-tab"), ("Open in New Window", "side.open-window")]);
+        let folder = target.location.folder().map(Path::to_path_buf);
+        if folder.is_some() {
+            section(&[("Copy Path", "side.copy-path")]);
+        } else {
+            section(&[("Empty Trash…", "win.empty-trash")]);
         }
-        let reset_b = Button::with_label("×");
-        reset_b.set_has_frame(false);
-        reset_b.set_cursor_from_name(Some("pointer"));
-        reset_b.add_css_class("thunder-swatch-btn");
-        reset_b.set_tooltip_text(Some("Reset folder color"));
-        {
-            let fc = self.folder_colors.clone();
-            let rt = self.runtime.clone();
-            let target = path.to_path_buf();
-            let pop_c = self.ctx_popover.clone();
-            let act_c = self.on_action.clone();
-            reset_b.connect_clicked(move |_| {
-                fc.set_many(&[target.clone()], None, &rt);
-                pop_c.popdown();
-                act_c(SidebarAction::FolderColorsChanged);
-            });
+        if let Some(i) = target.bookmark {
+            let s = section(&[("Rename Bookmark…", "side.rename")]);
+            if i > 0 {
+                s.append(Some("Move Up"), Some("side.up"));
+            }
+            if i + 1 < self.ctx.bookmarks.borrow().len() {
+                s.append(Some("Move Down"), Some("side.down"));
+            }
+            s.append(Some("Remove Bookmark"), Some("side.remove"));
+        } else if let Some(f) = &folder {
+            if !self.ctx.bookmarks.borrow().iter().any(|b| b.path == *f) {
+                section(&[("Add to Bookmarks", "side.add")]);
+            }
         }
-        swatch_row.append(&reset_b);
-        menu.append(&swatch_row);
-
-        let rect = anchor
-            .compute_bounds(&self.widget)
-            .map(|b| {
-                gtk4::gdk::Rectangle::new(
-                    (b.x() as i32) + x,
-                    (b.y() as i32) + y,
-                    1,
-                    1,
-                )
-            })
-            .unwrap_or_else(|| gtk4::gdk::Rectangle::new(x, y, 1, 1));
-
-        self.ctx_popover.set_child(Some(&menu));
-        self.ctx_popover.set_pointing_to(Some(&rect));
-        self.ctx_popover.popup();
+        let mounts = self.ctx.devices.mounts.borrow();
+        if mounts.iter().any(|m| m.is_ejectable && Some(&m.mount_point) == folder.as_ref()) {
+            section(&[("Unmount", "side.unmount")]);
+        }
+        if folder.is_some() {
+            section(&[]).append_item(&menu::color_item());
+            section(&[("Properties", "side.properties")]);
+        }
+        self.menu_for.replace(Some(target));
+        let point = at.compute_point(&self.widget, &gtk4::graphene::Point::new(x as f32, y as f32));
+        let (x, y) = point.map_or((x, y), |p| (p.x() as f64, p.y() as f64));
+        let pop = menu::popup(&self.widget, &menu, x, y);
+        if let Some(f) = folder {
+            menu::add_color_row(&self.ctx, &pop, vec![f]);
+        }
+        pop.popup();
     }
-}
 
-#[allow(dead_code)]
-fn build_default_roots(extra: &[(String, String, PathBuf)]) -> Vec<(String, String, PathBuf)> {
-    let mut roots = Vec::new();
-    if let Some(h) = dirs::home_dir() {
-        let hname = h
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Home".into());
-        roots.push((format!("{hname} (Home)"), "user-home-symbolic".into(), h));
+    fn add_menu_actions(self: &Rc<Self>) {
+        let group = gio::SimpleActionGroup::new();
+        let add = |name: &str, run: fn(&Rc<Sidebar>, MenuTarget)| {
+            let action = gio::SimpleAction::new(name, None);
+            let weak = Rc::downgrade(self);
+            action.connect_activate(move |_, _| {
+                if let Some(s) = weak.upgrade() {
+                    let target = s.menu_for.borrow().clone();
+                    if let Some(t) = target {
+                        run(&s, t);
+                    }
+                }
+            });
+            group.add_action(&action);
+        };
+        add("open-tab", |s, t| (s.on_action)(SidebarAction::OpenInTab(t.location)));
+        add("open-window", |s, t| (s.on_action)(SidebarAction::OpenInWindow(t.location)));
+        add("copy-path", |_, t| copy_text(&t.location.display()));
+        add("properties", |s, t| (s.on_action)(SidebarAction::Properties(t.location.nearest_folder())));
+        add("unmount", |s, t| s.ctx.unmount(&t.location.nearest_folder()));
+        add("add", |s, t| {
+            s.ctx.add_bookmark(&t.location.nearest_folder());
+        });
+        add("remove", |s, t| s.edit_bookmark(t, |list, i| {
+            list.remove(i);
+        }));
+        add("up", |s, t| s.edit_bookmark(t, |list, i| if i > 0 { list.swap(i, i - 1) }));
+        add("down", |s, t| s.edit_bookmark(t, |list, i| if i + 1 < list.len() { list.swap(i, i + 1) }));
+        add("rename", |s, t| {
+            let s = s.clone();
+            glib::spawn_future_local(async move {
+                let Some(old) = t.bookmark.and_then(|i| s.ctx.bookmarks.borrow().get(i).cloned()) else { return };
+                let window = s.widget.root().and_downcast::<gtk4::Window>();
+                let prompt = dialogs::NamePrompt {
+                    title: "Rename Bookmark",
+                    initial: &old.name,
+                    ok: "Rename",
+                    whole: true,
+                    taken: Box::new(|_| false),
+                };
+                if let Some(name) = dialogs::ask_name(window.as_ref(), prompt).await {
+                    s.edit_bookmark(t, move |list, i| list[i].name = name);
+                }
+            });
+        });
+        self.widget.insert_action_group("side", Some(&group));
     }
-    roots.push((
-        "Filesystem Root (/)".into(),
-        "drive-harddisk-symbolic".into(),
-        PathBuf::from("/"),
-    ));
-    roots.extend(extra.iter().cloned());
-    roots
+
+    fn edit_bookmark(&self, t: MenuTarget, change: impl FnOnce(&mut Vec<Bookmark>, usize)) {
+        self.ctx.edit_bookmarks(|list| {
+            // The list may have changed in another window.
+            if let Some(i) = t.bookmark.filter(|i| list.get(*i).is_some_and(|b| Some(b.path.as_path()) == t.location.folder())) {
+                change(list, i);
+            }
+        });
+    }
 }
 
 fn section_label(text: &str) -> Label {
-    let lbl = Label::new(Some(text));
-    lbl.set_xalign(0.0);
-    lbl.add_css_class("thunder-section-label");
-    lbl
+    let l = Label::builder().label(text).xalign(0.0).build();
+    l.add_css_class("thunder-section-label");
+    l
 }
 
-fn nav_row(
-    label: &str,
-    icon_name: &str,
-    path: PathBuf,
-    on_action: &Rc<dyn Fn(SidebarAction)>,
-) -> Button {
-    let btn = Button::new();
-    btn.set_has_frame(false);
-    btn.set_focus_on_click(false);
-    btn.set_cursor_from_name(Some("pointer"));
-    btn.add_css_class("thunder-sidebar-row");
-
+fn plain_row(label: &str, icon: &Image) -> Button {
     let content = GtkBox::new(Orientation::Horizontal, 8);
-    content.set_halign(Align::Start);
-    let icon = Image::from_icon_name(icon_name);
-    let lbl = Label::new(Some(label));
-    lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    lbl.set_xalign(0.0);
-    content.append(&icon);
-    content.append(&lbl);
-    btn.set_child(Some(&content));
-
-    let cb = on_action.clone();
-    btn.connect_clicked(move |_| cb(SidebarAction::Navigate(path.clone())));
-    btn
+    content.append(icon);
+    content.append(&Label::builder().label(label).xalign(0.0).ellipsize(gtk4::pango::EllipsizeMode::End).build());
+    let b = Button::builder().child(&content).has_frame(false).focus_on_click(false).build();
+    b.add_css_class("thunder-sidebar-row");
+    b
 }
 
-fn clear_box(b: &GtkBox) {
-    while let Some(c) = b.first_child() {
-        b.remove(&c);
+fn clear(b: &GtkBox) {
+    while let Some(child) = b.first_child() {
+        b.remove(&child);
     }
 }

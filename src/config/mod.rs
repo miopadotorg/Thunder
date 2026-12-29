@@ -236,11 +236,32 @@ pub struct Bookmark {
     pub path: PathBuf,
 }
 
+/// The bookmarks. At the first start, those of Thunar and other GTK programs are taken over.
 pub fn load_bookmarks(paths: &XdgPaths) -> Vec<Bookmark> {
-    std::fs::read_to_string(&paths.bookmarks_file)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    match std::fs::read_to_string(&paths.bookmarks_file) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        Err(_) => {
+            let gtk = paths.config_dir.with_file_name("gtk-3.0").join("bookmarks");
+            std::fs::read_to_string(gtk).map(|raw| parse_gtk_bookmarks(&raw)).unwrap_or_default()
+        }
+    }
+}
+
+/// Reads lines such as `file:///home/me/Some%20folder A name`. Remote addresses are left out.
+fn parse_gtk_bookmarks(text: &str) -> Vec<Bookmark> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut list: Vec<Bookmark> = Vec::new();
+    for line in text.lines() {
+        let (uri, name) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+        let Some(encoded) = uri.strip_prefix("file://").filter(|p| p.starts_with('/')) else { continue };
+        let bytes: Vec<u8> = percent_encoding::percent_decode_str(encoded).collect();
+        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        let name = if name.is_empty() { crate::fs::util::display_name(&path) } else { name.to_string() };
+        if !list.iter().any(|b| b.path == path) {
+            list.push(Bookmark { name, path });
+        }
+    }
+    list
 }
 
 pub fn save_bookmarks(paths: &XdgPaths, bookmarks: &[Bookmark]) -> Result<()> {
@@ -433,6 +454,14 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn bookmarks_of_other_programs_are_understood() {
+        let text = "file:///home/me/Some%20folder\nfile:///srv/data Work files\nsftp://host/x\n\nfile:///srv/data\n";
+        let list = parse_gtk_bookmarks(text);
+        let found: Vec<_> = list.iter().map(|b| (b.name.as_str(), b.path.to_str().unwrap())).collect();
+        assert_eq!(found, [("Some folder", "/home/me/Some folder"), ("Work files", "/srv/data")]);
+    }
 
     #[test]
     fn atomic_write_keeps_links_and_permissions() {
