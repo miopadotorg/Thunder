@@ -270,7 +270,7 @@ impl FilePane {
         column_view.set_single_click_activate(ctx.cfg.single_click);
         // Column headers only choose the order; the list is sorted by `sorter`.
         let any_order = || CustomSorter::new(|_, _| gtk4::Ordering::Equal);
-        let name_column = ColumnViewColumn::builder().title("Name").expand(true).fixed_width(180).resizable(true).sorter(&any_order()).build();
+        let name_column = ColumnViewColumn::builder().title("Name").expand(true).fixed_width(160).resizable(true).sorter(&any_order()).build();
         column_view.append_column(&name_column);
         let columns: Vec<_> = Column::ALL
             .into_iter()
@@ -1659,7 +1659,7 @@ impl FilePane {
 
     /// Whether the results of a search in subfolders are shown.
     pub fn is_searching(&self) -> bool {
-        self.filter_bar.is_visible() && self.subfolders.is_active() && !self.filter_entry.text().trim().is_empty()
+        self.filter_bar.get_visible() && self.subfolders.is_active() && !self.filter_entry.text().trim().is_empty()
     }
 
     pub fn open_filter(&self, subfolders: bool) {
@@ -1672,7 +1672,7 @@ impl FilePane {
     }
 
     pub fn filter_is_open(&self) -> bool {
-        self.filter_bar.is_visible()
+        self.filter_bar.get_visible()
     }
 
     pub fn close_filter(&self) {
@@ -1699,7 +1699,7 @@ impl FilePane {
     }
 
     fn filter_changed(&self, typing: bool) {
-        if !self.filter_bar.is_visible() {
+        if !self.filter_bar.get_visible() {
             return;
         }
         if let Some(t) = self.search_timer.take() {

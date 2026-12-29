@@ -164,6 +164,8 @@ pub struct JobProgress {
     pub summary: String,
     /// Top-level paths the job produced, set once it has finished.
     pub results: Vec<PathBuf>,
+    /// The finished job can be undone, at least in part.
+    pub undoable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,6 +477,8 @@ struct Job {
     dirty: Vec<PathBuf>,
     completed_items: usize,
     skipped: usize,
+    /// Files that had to make place for new ones and are gone.
+    replaced: usize,
     warning: Option<String>,
 }
 
@@ -512,6 +516,7 @@ impl Job {
             dirty: Vec::new(),
             completed_items: 0,
             skipped: 0,
+            replaced: 0,
             warning: None,
         }
     }
@@ -523,7 +528,7 @@ impl Job {
         let verb = op.past_tense();
         let res = self.perform(op);
         self.flush_transfers();
-        history.push_all(std::mem::take(&mut self.undo));
+        let undoable = history.push_all(std::mem::take(&mut self.undo));
 
         self.dirty.sort();
         self.dirty.dedup();
@@ -538,6 +543,7 @@ impl Job {
         };
         let mut p = self.progress(status);
         p.eta_seconds = None;
+        p.undoable = undoable;
         p.error = match res {
             Err(ThunderError::Cancelled) => None,
             Err(e) => Some(e.to_string()),
@@ -551,12 +557,18 @@ impl Job {
                     [one] => format!("“{}”", display_name(one)),
                     _ => count_items(self.completed_items),
                 };
-                match (self.completed_items, self.skipped) {
+                let mut text = match (self.completed_items, self.skipped) {
                     (0, 0) => "Nothing to do".into(),
                     (0, n) => format!("Skipped {}", count_items(n)),
                     (_, 0) => format!("{verb} {what}"),
                     (_, n) => format!("{verb} {what}, skipped {n}"),
+                };
+                match self.replaced {
+                    0 => {}
+                    1 => text.push_str(", replaced 1 file"),
+                    n => text.push_str(&format!(", replaced {n} files")),
                 }
+                text
             }
             JobStatus::Cancelled => format!("{} cancelled", self.label),
             _ => format!("{} failed: {}", self.label, p.error.as_deref().unwrap_or("unknown error")),
@@ -586,6 +598,7 @@ impl Job {
             error: None,
             summary: String::new(),
             results: Vec::new(),
+            undoable: false,
         }
     }
 
@@ -1186,6 +1199,7 @@ impl Job {
                         std::fs::remove_file(src).map_err(|e| ThunderError::from_io(src, e))?;
                     }
                     self.credit(&dst);
+                    self.replaced += usize::from(replace);
                     if record {
                         self.transfers.push(Transfer { src: src.into(), dst, copied: false });
                     }
@@ -1219,6 +1233,7 @@ impl Job {
             copy_special(src, &dst, &meta)?;
         }
         self.files_done += 1;
+        self.replaced += usize::from(replace);
         // A replaced file cannot be brought back, and removing its replacement would only make
         // things worse, so undoing a copy leaves it alone.
         if record && (self.moving || !replace) {
@@ -1274,6 +1289,7 @@ impl Job {
         let res = self.transfer_once(src, dst, record);
         if res.is_ok() {
             let _ = std::fs::remove_file(&aside);
+            self.replaced += 1;
         } else {
             let back = unique_path(dst, false);
             let _ = rename_noreplace(&aside, &back);

@@ -83,7 +83,6 @@ impl AppContext {
             FileOpKind::Move { sources, .. } => sources.iter().map(|s| (s.clone(), PathBuf::new())).collect(),
             _ => Vec::new(),
         };
-        let undoable = !matches!(op, FileOpKind::Delete { .. } | FileOpKind::EmptyTrash { .. } | FileOpKind::Restore { .. });
         let quiet = matches!(op, FileOpKind::ExtractMembers { temporary: true, .. });
         let id = self.runtime.ops.submit(op);
         let waiter = move |job: &JobProgress| {
@@ -108,8 +107,7 @@ impl AppContext {
                 (_, false) => job.summary.clone(),
                 (None, true) => return,
             };
-            let undo = undoable && job.status == JobStatus::Completed && ctx.runtime.ops.history.can_undo();
-            ctx.jobs.toasts.emit(&Toast { text, undo });
+            ctx.jobs.toasts.emit(&Toast { text, undo: job.undoable });
         };
         self.jobs.waiters.borrow_mut().insert(id, Box::new(waiter));
         id

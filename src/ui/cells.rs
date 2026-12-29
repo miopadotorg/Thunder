@@ -59,9 +59,9 @@ impl Column {
 
     pub fn width(self) -> i32 {
         match self {
-            Column::Size => 96,
-            Column::Type => 150,
-            Column::Modified | Column::Deleted => 150,
+            Column::Size => 84,
+            Column::Type => 130,
+            Column::Modified | Column::Deleted => 134,
             Column::Permissions => 110,
             Column::Location => 260,
         }

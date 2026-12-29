@@ -94,7 +94,7 @@ impl Inspector {
         if let Some(old) = self.0.wait.take() {
             old.remove();
         }
-        if !self.0.widget.is_visible() {
+        if !self.0.widget.get_visible() {
             return;
         }
         let me = Rc::downgrade(&self.0);

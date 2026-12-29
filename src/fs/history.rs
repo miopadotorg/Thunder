@@ -156,14 +156,16 @@ impl UndoHistory {
         self.inner.redo.lock().clear();
     }
 
-    /// Joins the entries of one operation, dropping empty ones.
-    pub fn push_all(&self, mut entries: Vec<UndoEntry>) {
+    /// Joins the entries of one operation, dropping empty ones. Returns false if none are left,
+    /// so that nobody offers to undo this operation and undoes the one before it.
+    pub fn push_all(&self, mut entries: Vec<UndoEntry>) -> bool {
         entries.retain(|e| !e.is_empty());
         match entries.len() {
-            0 => {}
+            0 => return false,
             1 => self.push(entries.remove(0)),
             _ => self.push(UndoEntry::Group(entries)),
         }
+        true
     }
 
     pub fn can_undo(&self) -> bool {

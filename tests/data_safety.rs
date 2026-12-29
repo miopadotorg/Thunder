@@ -139,6 +139,23 @@ async fn overwriting_moves_keep_unrelated_files_in_the_target_folder() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_only_replaced_files_does_not_offer_to_undo_an_older_operation() {
+    let t = TempDir::new().unwrap();
+    let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+    write(&src.join("a.txt"), "new");
+    write(&dst.join("a.txt"), "old");
+    write(&dst.join("b.txt"), "b");
+    let m = mgr();
+    let p = run(&m, FileOpKind::Rename { from: dst.join("b.txt"), to: dst.join("c.txt") }, None).await;
+    assert!(p.undoable);
+    let op = FileOpKind::Copy { sources: vec![src.join("a.txt")], dest_dir: dst.clone() };
+    let p = run(&m, op, Some(ConflictAction::Overwrite)).await;
+    assert_eq!(read(&dst.join("a.txt")), "new");
+    assert!(!p.undoable);
+    assert_eq!(p.summary, "Copied “a.txt”, replaced 1 file");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_folder_cannot_be_copied_or_moved_into_itself() {
     let t = TempDir::new().unwrap();
     let a = t.path().join("a");

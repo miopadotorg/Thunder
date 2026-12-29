@@ -381,24 +381,6 @@ window.thunder-window paned > separator {{
     font-weight: 600;
 }}
 
-.thunder-tree-chevron {{
-    min-width: 24px;
-    min-height: 24px;
-    padding: 0;
-    border-radius: {radius}px;
-    opacity: 0.78;
-    transition: background-color 120ms ease, opacity 120ms ease;
-}}
-
-.thunder-tree-chevron:hover {{
-    background-color: {pill_bg};
-    opacity: 1.0;
-}}
-
-.thunder-tree-root {{
-    font-weight: 600;
-}}
-
 .thunder-disk-box {{
     margin-top: 8px;
     margin-bottom: 2px;
@@ -616,14 +598,6 @@ window.thunder-window paned > separator {{
     color: #ffffff;
 }}
 
-.thunder-badge {{
-    font-size: 11px;
-    padding: 1px 7px;
-    border-radius: 99px;
-    background-color: {pill_bg};
-    border: 1px solid {border_css};
-}}
-
 .thunder-popover-section {{
     font-size: 10px;
     font-weight: 800;
@@ -756,6 +730,16 @@ window.thunder-dialog headerbar {{
     border-radius: {radius}px;
 }}
 
+.thunder-tree treeexpander {{
+    min-height: 26px;
+    border-spacing: 2px;
+}}
+
+.thunder-tree treeexpander indent,
+.thunder-tree treeexpander expander {{
+    min-width: 16px;
+}}
+
 .thunder-tree > row:hover {{
     background-color: {pill_bg};
 }}
@@ -781,13 +765,6 @@ button.thunder-swatch-btn {{
 popover button.thunder-swatch-btn:hover,
 button.thunder-swatch-btn:hover {{
     background-color: rgba(255, 255, 255, 0.14);
-}}
-
-.thunder-folder-dot {{
-    min-width: 8px;
-    min-height: 8px;
-    border-radius: 99px;
-    margin-right: 2px;
 }}
 
 .swatch-blue   {{ background-color: #38bdf8; }}

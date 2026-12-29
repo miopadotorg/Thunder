@@ -529,7 +529,7 @@ impl ThunderWindow {
     }
 
     pub(super) fn update_inspector(&self) {
-        if self.inspector.widget().is_visible() {
+        if self.inspector.widget().get_visible() {
             let pane = self.pane();
             self.inspector.show(pane.selected(), pane.location(), pane.item_count());
         }
@@ -865,9 +865,9 @@ impl ThunderWindow {
         s.hidden_columns = pane.hidden_columns();
         s.show_hidden = self.is_on("show-hidden");
         s.vim_mode = self.is_on("vim-mode");
-        s.sidebar_visible = self.sidebar.widget.is_visible();
+        s.sidebar_visible = self.sidebar.widget.get_visible();
         s.sidebar_mode = self.sidebar.mode().into();
-        s.preview_visible = self.inspector.widget().is_visible();
+        s.preview_visible = self.inspector.widget().get_visible();
         s.maximized = self.window.is_maximized();
         if s.sidebar_visible && self.main_split.position() > 0 {
             s.sidebar_width = self.main_split.position();
@@ -880,6 +880,9 @@ impl ThunderWindow {
     }
 
     pub fn save_session(&self) {
+        if let Some(timer) = self.save_timer.take() {
+            timer.remove();
+        }
         self.update_session();
         let saved = self.ctx.session.borrow().save(&self.ctx.xdg);
         if let Err(e) = saved {
