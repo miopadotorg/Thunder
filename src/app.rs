@@ -188,9 +188,25 @@ impl App {
         if let Err(e) = registered {
             return eprintln!("thunder-fm: could not offer {FILE_MANAGER}: {e}");
         }
-        // Owned until the program ends. Without a flag, a running file manager keeps the name.
-        let flags = gio::BusNameOwnerFlags::NONE;
-        let _owner = gio::bus_own_name_on_connection(&connection, FILE_MANAGER, flags, |_, _| {}, |_, _| {});
+        // Asks the bus directly: `bus_own_name` of gio 0.22 aborts the program when the bus goes
+        // away, as at logout. Without a flag, a running file manager keeps the name and Thunder
+        // gets it when that one ends.
+        connection.call(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "RequestName",
+            Some(&(FILE_MANAGER, 0u32).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            -1,
+            gio::Cancellable::NONE,
+            |reply| {
+                if let Err(e) = reply {
+                    eprintln!("thunder-fm: could not offer {FILE_MANAGER}: {e}");
+                }
+            },
+        );
     }
 
     /// Ends in good order when the desktop session ends.

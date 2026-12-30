@@ -1,7 +1,10 @@
 # Thunder File Manager — Default Configuration
-# Installed to $XDG_CONFIG_HOME/thunder-fm/thunder.toml on first run.
+# install.sh copies this to $XDG_CONFIG_HOME/thunder-fm/thunder.toml if there is none.
+#
+# View, sorting, appearance and window settings are the starting values: what you
+# change in the window is remembered and takes over from this file.
 
-view_mode = "list"            # "list" | "grid"
+view_mode = "list"            # "list" | "grid" | "compact"
 show_hidden = false
 vim_mode = false
 dual_pane_default = false
@@ -12,6 +15,8 @@ icon_size_grid = 96
 sort_column = "name"          # "name" | "size" | "modified" | "kind"
 sort_order = "asc"            # "asc" | "desc"
 folders_first = true
+single_click = false          # open items with one click
+folder_item_counts = true     # show how many items a folder holds
 
 # Thumbnailer sandboxing & throttling
 thumbnails_enabled = true
@@ -41,3 +46,11 @@ sidebar_width = 240
 # Window geometry
 window_width = 1280
 window_height = 780
+
+# Keyboard shortcuts: a command name and its key, a list of keys, or "" for none.
+# F1 shows every command; its name here is the one you can also type after ":".
+# A table has to stay at the end of the file.
+[shortcuts]
+# reload = ["F5", "Ctrl+Alt+R"]
+# new-file = "Ctrl+Alt+N"
+# trash = ""
