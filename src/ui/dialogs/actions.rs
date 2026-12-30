@@ -22,6 +22,8 @@ pub fn open_custom_actions_dialog(ctx: &AppContext, parent: Option<&Window>) {
     root.append(&hint);
     let list = ListBox::new();
     list.add_css_class("boxed-list");
+    // A click selects a row for the buttons below, and a double click edits it.
+    list.set_activate_on_single_click(false);
     list.set_placeholder(Some(&Label::new(Some("No custom actions yet"))));
     root.append(&ScrolledWindow::builder().vexpand(true).child(&list).build());
     let status = label_dim("");
@@ -356,6 +358,14 @@ fn open_editor(ctx: &AppContext, parent: &Window, action: CustomAction, on_save:
     ));
     let ctx = ctx.clone();
     let first = name.clone();
+    // Enter in a field saves, as in the other forms.
+    for e in [&name, &description, &command, &icon, &shortcut, &patterns, &others] {
+        e.connect_activate(glib::clone!(
+            #[weak]
+            save,
+            move |_| save.emit_clicked()
+        ));
+    }
     save.connect_clicked(glib::clone!(
         #[weak]
         win,

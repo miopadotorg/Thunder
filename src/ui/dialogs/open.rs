@@ -31,6 +31,8 @@ pub fn open_with_dialog(
 
     let list = gtk4::ListBox::new();
     list.set_selection_mode(gtk4::SelectionMode::Browse);
+    // A click only selects, so that “Always use it” can still be ticked afterwards.
+    list.set_activate_on_single_click(false);
     list.add_css_class("boxed-list");
     list.set_placeholder(Some(&Label::new(Some("No matching application"))));
     let scroll = ScrolledWindow::new();

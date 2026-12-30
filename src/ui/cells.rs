@@ -157,6 +157,22 @@ impl FileCell {
                 }
             }
             label.set_ellipsize(if kind == CellKind::Grid { pango::EllipsizeMode::End } else { pango::EllipsizeMode::Middle });
+            // The whole name is shown on hover only where it is cut off, so that no bubble covers
+            // the context menu of a name that can already be read.
+            cell.set_has_tooltip(true);
+            cell.connect_query_tooltip(glib::clone!(
+                #[weak]
+                label,
+                #[upgrade_or]
+                false,
+                move |_, _, _, _, tooltip| {
+                    let cut = label.layout().is_ellipsized();
+                    if cut {
+                        tooltip.set_text(Some(&label.text()));
+                    }
+                    cut
+                }
+            ));
         }
         cell.append(&label);
         let _ = imp.label.set(label);
@@ -236,7 +252,6 @@ impl FileCell {
 
         // A line break in a file name must not change the height of the row.
         label.set_text(&entry.name.replace(['\n', '\r'], "␤"));
-        self.set_tooltip_text((kind != CellKind::Name || entry.name.chars().count() > 40).then_some(entry.name.as_str()));
         for (class, on) in [("thunder-cut", ctx.clipboard.is_cut(&entry.path)), ("thunder-hidden", entry.is_hidden)] {
             if on {
                 self.add_css_class(class);
