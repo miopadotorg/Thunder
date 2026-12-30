@@ -14,6 +14,7 @@ tokio = { version = "1", features = [
     "sync",
     "time",
     "process",
+    "signal",
     "net",
     "macros",
 ] }
@@ -30,8 +31,14 @@ image = { version = "0.25", default-features = false, features = [
     "bmp",
     "ico",
 ] }
-flate2 = "1"
-crc32fast = "1"
+png = "0.18"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+bzip2 = "0.6"
+lzma-rust2 = "0.27"
+zstd = { version = "0.14", features = ["zstdmt"] }
+tar = { version = "0.4", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "bzip2", "zstd", "deflate64"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2", "deflate", "ppmd", "zstd"] }
 quick-xml = "0.42"
 percent-encoding = "2"
 shlex = "1"
@@ -43,6 +50,7 @@ walkdir = "2"
 
 [dev-dependencies]
 tempfile = "3"
+crc32fast = "1"
 
 [profile.release]
 opt-level = 3

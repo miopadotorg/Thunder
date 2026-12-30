@@ -1,4 +1,5 @@
-// src/lib.rs — Crate root exporting backend and UI modules
+// src/lib.rs — Crate root
+pub mod app;
 pub mod config;
 pub mod error;
 pub mod fs;

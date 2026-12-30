@@ -1,11 +1,25 @@
 // src/ui/mod.rs — Native GTK4 UI layer (strictly virtualized models, zero blocking I/O)
+pub mod appearance;
+pub mod cells;
+pub mod clipboard;
+pub mod commands;
+pub mod context;
+pub mod devices;
 pub mod dialogs;
+pub mod dnd;
 pub mod file_object;
 pub mod inspector;
+pub mod jobs;
+pub mod keys;
+pub mod location;
+pub mod menu;
+pub mod open;
 pub mod pane;
 pub mod pathbar;
 pub mod sidebar;
 pub mod terminal_drawer;
+pub mod thumbs;
+pub mod tree;
 pub mod window;
 
 use std::cell::RefCell;
@@ -229,6 +243,11 @@ pub fn build_theme_css(opts: &ThemeOptions) -> String {
         };
 
     let accent = accent_hex(&opts.accent).unwrap_or(default_accent);
+    // Menus and dialogs are not see-through, as text on top of other text is hard to read.
+    let solid = match win_bg.strip_prefix("rgba(").and_then(|c| c.rsplit_once(',')) {
+        Some((rgb, _)) => format!("rgb({rgb})"),
+        None => "@theme_bg_color".to_string(),
+    };
     let active_bg = if is_native && accent_hex(&opts.accent).is_none() {
         "alpha(@theme_selected_bg_color, 0.24)".to_string()
     } else {
@@ -273,6 +292,28 @@ window.thunder-window headerbar button {{
     min-width: 28px;
     padding: 2px 6px;
     margin: 2px 1px;
+    border-color: transparent;
+    border-radius: {radius}px;
+    background-color: transparent;
+}}
+
+window.thunder-window headerbar button:hover {{
+    background-color: {pill_bg};
+}}
+
+window.thunder-window headerbar button:checked,
+window.thunder-window button.toggle:checked {{
+    background-color: {active_bg};
+    background-image: none;
+    border-color: alpha({accent}, 0.45);
+}}
+
+.thunder-sidebar .linked > button {{
+    background-color: {pill_bg};
+    background-image: none;
+    border-color: {border_css};
+    box-shadow: none;
+    min-height: 26px;
 }}
 
 /* Keep internal list/grid layers transparent so compositor blur shines through */
@@ -337,24 +378,6 @@ window.thunder-window paned > separator {{
 .thunder-sidebar-active {{
     background-color: {active_bg};
     box-shadow: inset 0 0 0 1px alpha({accent}, 0.45);
-    font-weight: 600;
-}}
-
-.thunder-tree-chevron {{
-    min-width: 24px;
-    min-height: 24px;
-    padding: 0;
-    border-radius: {radius}px;
-    opacity: 0.78;
-    transition: background-color 120ms ease, opacity 120ms ease;
-}}
-
-.thunder-tree-chevron:hover {{
-    background-color: {pill_bg};
-    opacity: 1.0;
-}}
-
-.thunder-tree-root {{
     font-weight: 600;
 }}
 
@@ -451,6 +474,12 @@ window.thunder-window paned > separator {{
 .thunder-pane gridview > child {{
     margin: 4px;
     border-radius: {pill_radius}px;
+}}
+
+/* The default theme keeps a lot of space around boxes in grids. */
+.thunder-pane gridview > child box {{
+    margin: 0;
+    border-spacing: 0;
 }}
 
 .thunder-pane gridview > child:hover {{
@@ -575,20 +604,194 @@ window.thunder-window paned > separator {{
     color: #ffffff;
 }}
 
-.thunder-badge {{
-    font-size: 11px;
-    padding: 1px 7px;
-    border-radius: 99px;
-    background-color: {pill_bg};
-    border: 1px solid {border_css};
-}}
-
 .thunder-popover-section {{
     font-size: 10px;
     font-weight: 800;
     letter-spacing: 0.05em;
     opacity: 0.55;
     margin-top: 4px;
+}}
+
+/* Menus and dialogs */
+window.thunder-window popover > contents,
+window.thunder-dialog popover > contents {{
+    background-color: {solid};
+    background-image: none;
+    border: 1px solid {border_css};
+    border-radius: {pill_radius}px;
+    {fg_css}
+}}
+
+window.thunder-window popover > arrow,
+window.thunder-dialog popover > arrow {{
+    background-color: {solid};
+    border: 1px solid {border_css};
+}}
+
+window.thunder-window popover modelbutton {{
+    min-height: 26px;
+}}
+
+window.thunder-window popover separator {{
+    margin: 3px 0;
+}}
+
+window.thunder-window popover modelbutton:hover,
+window.thunder-window popover modelbutton:selected {{
+    background-color: {active_bg};
+}}
+
+window.thunder-dialog {{
+    background-color: {solid};
+    font-size: {font_px}px;
+    {fg_css}
+}}
+
+window.thunder-dialog entry,
+window.thunder-dialog spinbutton,
+window.thunder-dialog textview,
+window.thunder-dialog list,
+window.thunder-dialog listview,
+window.thunder-dialog columnview,
+window.thunder-window popover entry {{
+    background-color: {pill_bg};
+    background-image: none;
+}}
+
+window.thunder-dialog textview text,
+window.thunder-dialog columnview listview {{
+    background-color: transparent;
+}}
+
+window.thunder-dialog headerbar {{
+    background-color: {solid};
+    background-image: none;
+    border-bottom: 1px solid {border_css};
+    box-shadow: none;
+}}
+
+.thunder-toast {{
+    background-color: {solid};
+    border: 1px solid alpha({accent}, 0.55);
+    border-radius: {pill_radius}px;
+    padding: 6px 6px 6px 14px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    {fg_css}
+}}
+
+.thunder-busy > button {{
+    color: {accent};
+}}
+
+.thunder-jobs {{
+    padding: 6px;
+}}
+
+/* States of files and drop targets */
+.thunder-drop {{
+    background-color: {active_bg};
+    box-shadow: inset 0 0 0 2px {accent};
+}}
+
+/* The default theme turns the text of buttons green. */
+window.thunder-window button:drop(active),
+.thunder-tab-pill:drop(active) {{
+    color: inherit;
+    border-color: {accent};
+    box-shadow: inset 0 0 0 1px {accent};
+}}
+
+.thunder-files.thunder-drop {{
+    background-color: alpha({accent}, 0.06);
+}}
+
+.thunder-files.thunder-drop-inside {{
+    background: none;
+    box-shadow: none;
+}}
+
+.thunder-drag {{
+    background: none;
+}}
+
+.thunder-drag label {{
+    background-color: {accent};
+    color: #ffffff;
+    border-radius: 99px;
+    padding: 1px 7px;
+    font-weight: bold;
+}}
+
+.thunder-cut {{
+    opacity: 0.5;
+}}
+
+.thunder-hidden {{
+    opacity: 0.7;
+}}
+
+.thunder-detail {{
+    opacity: 0.68;
+    font-size: 0.9em;
+}}
+
+.thunder-pane gridview.thunder-compact > child {{
+    margin: 1px 2px;
+    padding: 0;
+}}
+
+.thunder-compact-card {{
+    padding: {row_pad_v}px 8px;
+}}
+
+window.thunder-window *:focus-visible,
+window.thunder-dialog *:focus-visible {{
+    outline-color: alpha({accent}, 0.6);
+}}
+
+.thunder-empty {{
+    opacity: 0.62;
+    padding: 24px;
+}}
+
+.thunder-path-row {{
+    padding: 5px 8px;
+    border-bottom: 1px solid {border_css};
+}}
+
+.thunder-breadcrumb-current {{
+    font-weight: 700;
+}}
+
+.thunder-tree,
+.thunder-tree > row {{
+    background-color: transparent;
+    background-image: none;
+}}
+
+.thunder-tree > row {{
+    padding: 0;
+    margin: 0;
+    border-radius: {radius}px;
+}}
+
+.thunder-tree treeexpander {{
+    min-height: 26px;
+    border-spacing: 2px;
+}}
+
+.thunder-tree treeexpander indent,
+.thunder-tree treeexpander expander {{
+    min-width: 16px;
+}}
+
+.thunder-tree > row:hover {{
+    background-color: {pill_bg};
+}}
+
+.thunder-tree > row:selected {{
+    background-color: {active_bg};
+    box-shadow: inset 0 0 0 1px alpha({accent}, 0.45);
 }}
 
 /* Circular color swatch buttons & folder tag dots */
@@ -607,13 +810,6 @@ button.thunder-swatch-btn {{
 popover button.thunder-swatch-btn:hover,
 button.thunder-swatch-btn:hover {{
     background-color: rgba(255, 255, 255, 0.14);
-}}
-
-.thunder-folder-dot {{
-    min-width: 8px;
-    min-height: 8px;
-    border-radius: 99px;
-    margin-right: 2px;
 }}
 
 .swatch-blue   {{ background-color: #38bdf8; }}

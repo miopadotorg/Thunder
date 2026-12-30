@@ -6,7 +6,7 @@ pub type Result<T> = std::result::Result<T, ThunderError>;
 
 #[derive(Debug, Error)]
 pub enum ThunderError {
-    #[error("I/O error at {path}: {source}")]
+    #[error("{path}: {source}")]
     Io {
         path: PathBuf,
         #[source]
@@ -18,6 +18,12 @@ pub enum ThunderError {
 
     #[error("Not found: {0}")]
     NotFound(PathBuf),
+
+    #[error("Already exists: {0}")]
+    AlreadyExists(PathBuf),
+
+    #[error("{0}")]
+    Op(String),
 
     #[error("Broken symlink: {0} -> {1}")]
     BrokenSymlink(PathBuf, String),
@@ -56,6 +62,7 @@ impl ThunderError {
         match source.kind() {
             std::io::ErrorKind::PermissionDenied => Self::PermissionDenied(path),
             std::io::ErrorKind::NotFound => Self::NotFound(path),
+            std::io::ErrorKind::AlreadyExists => Self::AlreadyExists(path),
             _ => Self::Io { path, source },
         }
     }

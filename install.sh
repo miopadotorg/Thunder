@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# --default also makes Thunder the program that opens folders, including for
+# "Show in folder" in browsers and other programs.
+make_default=false
+case "${1:-}" in
+    "") ;;
+    --default) make_default=true ;;
+    *) echo "Usage: $0 [--default]" >&2; exit 2 ;;
+esac
+cd -- "$(dirname -- "$0")"
+
 APP_NAME="thunder-fm"
 BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${HOME}/.local/share/applications"
 ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
+SERVICE_DIR="${HOME}/.local/share/dbus-1/services"
 CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/thunder-fm"
 
 echo "==> Building Thunder release binary..."
@@ -35,6 +46,20 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
+fi
+
+if "${make_default}"; then
+    echo "==> Making Thunder the default file manager..."
+    mkdir -p "${SERVICE_DIR}"
+    sed "s|@BIN@|${BIN_DIR}/${APP_NAME}|g" assets/org.freedesktop.FileManager1.service \
+        > "${SERVICE_DIR}/org.freedesktop.FileManager1.service"
+    if command -v xdg-mime >/dev/null 2>&1; then
+        xdg-mime default "${APP_NAME}.desktop" inode/directory
+    elif command -v gio >/dev/null 2>&1; then
+        gio mime inode/directory "${APP_NAME}.desktop" >/dev/null
+    else
+        echo "Neither xdg-mime nor gio is installed: choose the default file manager in your desktop's settings." >&2
+    fi
 fi
 
 echo ""

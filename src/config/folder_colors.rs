@@ -1,9 +1,9 @@
 // src/config/folder_colors.rs — Per-folder color tags + pure-Rust glossy SDF folder icon renderer
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::config::atomic_write;
 use crate::error::{Result, ThunderError};
@@ -98,6 +98,7 @@ pub fn swatch_by_id(id: &str) -> Option<&'static FolderSwatch> {
 pub struct FolderColorStore {
     path: Arc<PathBuf>,
     map: Arc<RwLock<HashMap<PathBuf, String>>>,
+    saving: Arc<Mutex<()>>,
 }
 
 impl FolderColorStore {
@@ -116,6 +117,7 @@ impl FolderColorStore {
         Self {
             path: Arc::new(path),
             map: Arc::new(RwLock::new(map)),
+            saving: Arc::default(),
         }
     }
 
@@ -139,57 +141,65 @@ impl FolderColorStore {
         }
     }
 
-    pub fn set_many(&self, paths: &[PathBuf], color_id: Option<&str>, runtime: &RuntimeHub) {
-        {
-            let mut guard = self.map.write();
+    fn assign(&self, paths: &[PathBuf], color_id: Option<&str>) {
+        let mut map = self.map.write();
+        for p in paths {
             match color_id.and_then(swatch_by_id) {
-                Some(sw) => {
-                    for p in paths {
-                        guard.insert(p.clone(), sw.id.to_string());
-                    }
-                }
-                None => {
-                    for p in paths {
-                        guard.remove(p);
-                    }
-                }
-            }
+                Some(sw) => map.insert(p.clone(), sw.id.to_string()),
+                None => map.remove(p),
+            };
         }
+    }
+
+    pub fn set_many(&self, paths: &[PathBuf], color_id: Option<&str>, runtime: &RuntimeHub) {
+        self.assign(paths, color_id);
         let store = self.clone();
-        runtime.spawn_blocking(move || {
+        runtime.spawn_save(move || {
             let _ = store.save_sync();
         });
     }
 
     pub fn set_many_sync(&self, paths: &[PathBuf], color_id: Option<&str>) -> Result<()> {
-        {
-            let mut guard = self.map.write();
-            match color_id.and_then(swatch_by_id) {
-                Some(sw) => {
-                    for p in paths {
-                        guard.insert(p.clone(), sw.id.to_string());
-                    }
-                }
-                None => {
-                    for p in paths {
-                        guard.remove(p);
-                    }
-                }
-            }
-        }
+        self.assign(paths, color_id);
         self.save_sync()
     }
 
     pub fn save_sync(&self) -> Result<()> {
-        let serialized: HashMap<String, String> = self
+        // Held while writing, so that an older state can never replace a newer one.
+        let _saving = self.saving.lock();
+        let serialized: BTreeMap<String, String> = self
             .map
             .read()
             .iter()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.clone()))
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.clone())))
             .collect();
         let raw = serde_json::to_string_pretty(&serialized)
             .map_err(|e| ThunderError::Config(e.to_string()))?;
         atomic_write(&self.path, raw.as_bytes())
+    }
+
+    /// Follows folders that were moved or renamed, so they keep their color.
+    pub fn renamed(&self, pairs: &[(PathBuf, PathBuf)], runtime: &RuntimeHub) {
+        let mut moved = Vec::new();
+        {
+            let mut map = self.map.write();
+            for (from, to) in pairs {
+                let keys: Vec<PathBuf> = map.keys().filter(|k| k.starts_with(from)).cloned().collect();
+                for key in keys {
+                    let (Ok(rest), Some(color)) = (key.strip_prefix(from), map.remove(&key)) else { continue };
+                    let new = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
+                    moved.push((new, color));
+                }
+            }
+            if moved.is_empty() {
+                return;
+            }
+            map.extend(moved);
+        }
+        let store = self.clone();
+        runtime.spawn_save(move || {
+            let _ = store.save_sync();
+        });
     }
 }
 

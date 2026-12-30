@@ -2,6 +2,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::{Condvar, Mutex};
 use tokio::runtime::{Builder, Handle, Runtime};
 
 use crate::fs::mounts::MountMonitor;
@@ -18,6 +19,8 @@ pub struct RuntimeHub {
     pub thumbs: Arc<ThumbnailEngine>,
     pub mounts: Arc<MountMonitor>,
     pub remote_timeout: Duration,
+    /// How many files are being written that the program must not end before.
+    saving: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl RuntimeHub {
@@ -29,7 +32,9 @@ impl RuntimeHub {
 
         let rt = Builder::new_multi_thread()
             .worker_threads(io_workers)
-            .max_blocking_threads(io_workers * 2)
+            // File jobs, listings and stuck network mounts each hold a thread, so this must be
+            // well above the number of jobs that run at once. Idle threads go away by themselves.
+            .max_blocking_threads(128)
             .thread_name("thunder-io")
             .enable_all()
             .build()
@@ -39,6 +44,7 @@ impl RuntimeHub {
         let ops = Arc::new(FileOpsManager::new(handle.clone()));
         let thumbs = Arc::new(ThumbnailEngine::new(thumb_cfg));
         let mounts = Arc::new(MountMonitor::new(handle));
+        rt.spawn_blocking(crate::fs::thumbnail::load_thumbnailers);
 
         Self {
             rt: Arc::new(rt),
@@ -46,6 +52,7 @@ impl RuntimeHub {
             thumbs,
             mounts,
             remote_timeout: Duration::from_millis(remote_timeout_ms.max(500)),
+            saving: Arc::default(),
         }
     }
 
@@ -67,5 +74,33 @@ impl RuntimeHub {
         R: Send + 'static,
     {
         self.rt.spawn_blocking(f)
+    }
+
+    /// Like `spawn_blocking`, for saving something: `finish` waits for it.
+    pub fn spawn_save(&self, f: impl FnOnce() + Send + 'static) {
+        struct Done(Arc<(Mutex<usize>, Condvar)>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                *self.0 .0.lock() -= 1;
+                self.0 .1.notify_all();
+            }
+        }
+        *self.saving.0.lock() += 1;
+        let done = Done(self.saving.clone());
+        self.rt.spawn_blocking(move || {
+            let _done = done;
+            f();
+        });
+    }
+
+    /// Waits until everything is saved and stopped file operations have cleaned up, but not
+    /// longer than `limit`. Other background work is given up.
+    pub fn finish(&self, limit: Duration) {
+        let end = std::time::Instant::now() + limit;
+        while self.ops.active_jobs() > 0 && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut saving = self.saving.0.lock();
+        while *saving > 0 && !self.saving.1.wait_until(&mut saving, end).timed_out() {}
     }
 }

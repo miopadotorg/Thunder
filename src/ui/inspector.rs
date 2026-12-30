@@ -1,537 +1,383 @@
-// src/ui/inspector.rs — Collapsible Quick-Look Preview Inspector (Space / toolbar toggle)
-// Performs all image decoding, text snippet reads, archive listing, and folder counting off-thread.
+// src/ui/inspector.rs — The preview panel: a look at the selected file without opening it
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::cell::RefCell;
+use std::time::Duration;
 
-use gtk4::gdk;
-use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, Image, Label, Orientation, Picture, ScrolledWindow, TextView,
-    WrapMode,
+    glib, Align, Box as GtkBox, Button, ContentFit, Image, Label, Orientation, Picture, PolicyType, ScrolledWindow,
+    TextView, Widget, WrapMode,
 };
-use image::imageops::FilterType;
-use image::ImageReader;
 
-use crate::config::folder_colors::FolderColorStore;
 use crate::fs::archive::list_archive_dir;
-use crate::fs::renamer::read_media_metadata;
-use crate::fs::{format_bytes, format_timestamp, format_mode, DiskUsage, FileEntry, FileKind};
-use crate::runtime::RuntimeHub;
-use crate::ui::FolderIconCache;
+use crate::fs::mime::{is_text_type, sniff_mime_sync, type_description};
+use crate::fs::renamer::{read_media_metadata, MediaMetadata};
+use crate::fs::scanner::query_disk_usage;
+use crate::fs::{format_bytes, format_mode, format_timestamp, FileEntry, FileKind, UNKNOWN_TIME};
+use crate::ui::context::AppContext;
+use crate::ui::location::Location;
+use crate::ui::thumbs::texture_from_rgba;
 
-const PREVIEW_MAX_TEXT_BYTES: usize = 4096;
-const PREVIEW_MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
-const PREVIEW_MAX_IMAGE_DIM: u32 = 8192;
-
-#[derive(Debug, Clone)]
-pub enum InspectorAction {
-    Open(FileEntry),
-    Rename(FileEntry),
-    Trash(Vec<PathBuf>),
-    CopyPath(PathBuf),
-}
+const TEXT_BYTES: usize = 8 * 1024;
+const ARCHIVE_NAMES: usize = 40;
 
 #[derive(Clone)]
-pub struct PreviewInspector {
-    pub widget: GtkBox,
-    title_lbl: Label,
-    subtitle_lbl: Label,
-    preview_box: GtkBox,
-    meta_box: GtkBox,
-    actions_box: GtkBox,
-    cancel: Rc<RefCell<Option<Arc<AtomicBool>>>>,
-    runtime: RuntimeHub,
-    folder_colors: FolderColorStore,
-    default_folder_color: Rc<RefCell<String>>,
-    icon_cache: FolderIconCache,
-    on_action: Rc<dyn Fn(InspectorAction)>,
+pub struct Inspector(Rc<Inner>);
+
+struct Inner {
+    widget: GtkBox,
+    ctx: AppContext,
+    title: Label,
+    subtitle: Label,
+    preview: GtkBox,
+    rows: GtkBox,
+    buttons: GtkBox,
+    wait: Cell<Option<glib::SourceId>>,
+    /// Counts what was shown, so that late results for something else are dropped.
+    turn: Arc<AtomicU64>,
 }
 
-impl PreviewInspector {
-    pub fn new(
-        visible: bool,
-        runtime: RuntimeHub,
-        folder_colors: FolderColorStore,
-        default_folder_color: Rc<RefCell<String>>,
-        icon_cache: FolderIconCache,
-        on_action: impl Fn(InspectorAction) + 'static,
-    ) -> Self {
-        let on_action: Rc<dyn Fn(InspectorAction)> = Rc::new(on_action);
-        let root = GtkBox::new(Orientation::Vertical, 10);
-        root.add_css_class("thunder-inspector");
-        root.set_width_request(275);
-        root.set_hexpand(false);
-        root.set_visible(visible);
+impl Inspector {
+    pub fn new(ctx: &AppContext) -> Self {
+        let widget = GtkBox::new(Orientation::Vertical, 8);
+        widget.add_css_class("thunder-inspector");
+        widget.set_width_request(275);
+        widget.set_hexpand(false);
+        let head = Label::builder().label("PREVIEW").xalign(0.0).css_classes(["thunder-section-label"]).build();
+        widget.append(&head);
 
-        let header = GtkBox::new(Orientation::Horizontal, 6);
-        let hdr_lbl = Label::new(Some("INSPECTOR"));
-        hdr_lbl.add_css_class("thunder-section-label");
-        hdr_lbl.set_hexpand(true);
-        hdr_lbl.set_xalign(0.0);
-        hdr_lbl.set_margin_top(0);
-        header.append(&hdr_lbl);
-        root.append(&header);
-
-        let scroll = ScrolledWindow::new();
-        scroll.set_vexpand(true);
-        scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        let label = |class: &str| {
+            let l = Label::builder().xalign(0.0).wrap(true).wrap_mode(gtk4::pango::WrapMode::WordChar).build();
+            l.add_css_class(class);
+            l
+        };
+        let (title, subtitle) = (label("heading"), label("dim-label"));
+        title.set_selectable(true);
+        let preview = GtkBox::new(Orientation::Vertical, 6);
+        preview.add_css_class("thunder-inspector-preview");
+        let rows = GtkBox::new(Orientation::Vertical, 4);
+        let buttons = GtkBox::new(Orientation::Horizontal, 6);
+        buttons.set_homogeneous(true);
 
         let inner = GtkBox::new(Orientation::Vertical, 10);
-        let preview_box = GtkBox::new(Orientation::Vertical, 6);
-        preview_box.set_halign(Align::Fill);
+        inner.append(&preview);
+        inner.append(&title);
+        inner.append(&subtitle);
+        inner.append(&rows);
+        inner.append(&buttons);
+        let scroll = ScrolledWindow::builder().vexpand(true).hscrollbar_policy(PolicyType::Never).child(&inner).build();
+        widget.append(&scroll);
+        Self(Rc::new(Inner {
+            widget,
+            ctx: ctx.clone(),
+            title,
+            subtitle,
+            preview,
+            rows,
+            buttons,
+            wait: Cell::new(None),
+            turn: Arc::default(),
+        }))
+    }
 
-        let title_lbl = Label::new(Some("No Selection"));
-        title_lbl.set_xalign(0.0);
-        title_lbl.set_wrap(true);
-        title_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        title_lbl.add_css_class("heading");
+    pub fn widget(&self) -> &GtkBox {
+        &self.0.widget
+    }
 
-        let subtitle_lbl = Label::new(None);
-        subtitle_lbl.set_xalign(0.0);
-        subtitle_lbl.set_wrap(true);
-        subtitle_lbl.add_css_class("dim-label");
-
-        let meta_box = GtkBox::new(Orientation::Vertical, 4);
-        let actions_box = GtkBox::new(Orientation::Horizontal, 6);
-        actions_box.set_margin_top(4);
-
-        inner.append(&preview_box);
-        inner.append(&title_lbl);
-        inner.append(&subtitle_lbl);
-        inner.append(&gtk4::Separator::new(Orientation::Horizontal));
-        inner.append(&meta_box);
-        inner.append(&actions_box);
-        scroll.set_child(Some(&inner));
-        root.append(&scroll);
-
-        Self {
-            widget: root,
-            title_lbl,
-            subtitle_lbl,
-            preview_box,
-            meta_box,
-            actions_box,
-            cancel: Rc::new(RefCell::new(None)),
-            runtime,
-            folder_colors,
-            default_folder_color,
-            icon_cache,
-            on_action,
+    /// Shows the selection, or the location itself when nothing is selected. Waits a moment, so
+    /// that going through a list quickly does not load a preview for every file on the way.
+    pub fn show(&self, entries: Vec<Rc<FileEntry>>, location: Location, items: u32) {
+        let turn = self.0.turn.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(old) = self.0.wait.take() {
+            old.remove();
         }
-    }
-
-    pub fn is_visible(&self) -> bool {
-        self.widget.is_visible()
-    }
-
-    pub fn set_visible(&self, visible: bool) {
-        self.widget.set_visible(visible);
-    }
-
-    fn reset_cancel(&self) -> Arc<AtomicBool> {
-        if let Some(old) = self.cancel.borrow_mut().take() {
-            old.store(true, Ordering::Relaxed);
+        if !self.0.widget.get_visible() {
+            return;
         }
-        let next = Arc::new(AtomicBool::new(false));
-        *self.cancel.borrow_mut() = Some(next.clone());
-        next
+        let me = Rc::downgrade(&self.0);
+        let id = glib::timeout_add_local_once(Duration::from_millis(70), move || {
+            let Some(me) = me.upgrade() else { return };
+            me.wait.set(None);
+            glib::spawn_future_local(async move {
+                match entries.as_slice() {
+                    [] => me.show_location(location, items, turn).await,
+                    [one] => me.show_entry(one, turn).await,
+                    many => me.show_many(many),
+                }
+            });
+        });
+        self.0.wait.set(Some(id));
     }
 
-    pub fn inspect_dir(&self, dir: &Path, item_count: u32, disk: Option<DiskUsage>) {
-        let _ = self.reset_cancel();
-        clear_box(&self.preview_box);
-        clear_box(&self.meta_box);
-        clear_box(&self.actions_box);
+    /// Stops loading. For when the panel is hidden.
+    pub fn stop(&self) {
+        self.0.turn.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
-        let icon = Image::new();
-        icon.set_pixel_size(72);
+impl Inner {
+    fn current(&self, turn: u64) -> bool {
+        self.turn.load(Ordering::Relaxed) == turn
+    }
+
+    fn start(&self, title: &str, subtitle: &str, icon: &Image) {
+        for b in [&self.rows, &self.buttons] {
+            clear(b);
+        }
+        self.title.set_text(title);
+        self.subtitle.set_text(subtitle);
+        icon.set_pixel_size(80);
         icon.set_halign(Align::Center);
-        let def_col = self.default_folder_color.borrow().clone();
-        if let Some(sw) = self.folder_colors.effective_swatch(dir, &def_col) {
-            let tex = self.icon_cache.get_or_render(sw, 96);
-            icon.set_paintable(Some(&tex));
-        } else {
-            icon.set_icon_name(Some("folder-symbolic"));
-        }
-        let frame = GtkBox::new(Orientation::Vertical, 0);
-        frame.add_css_class("thunder-inspector-preview");
-        frame.set_margin_top(4);
-        frame.set_margin_bottom(4);
-        frame.append(&icon);
-        self.preview_box.append(&frame);
-
-        let name = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/".into());
-        self.title_lbl.set_text(&name);
-        self.subtitle_lbl.set_text(&dir.display().to_string());
-
-        add_meta_row(&self.meta_box, "Items", &format!("{item_count}"));
-        if let Some(du) = disk {
-            let used = du.total_bytes.saturating_sub(du.available_bytes);
-            add_meta_row(&self.meta_box, "Free Space", &format_bytes(du.available_bytes));
-            add_meta_row(&self.meta_box, "Total Disk", &format_bytes(du.total_bytes));
-            add_meta_row(&self.meta_box, "Used", &format_bytes(used));
-        }
-
-        let copy_btn = action_btn("Copy Path", "edit-copy-symbolic");
-        let cb = self.on_action.clone();
-        let p = dir.to_path_buf();
-        copy_btn.connect_clicked(move |_| cb(InspectorAction::CopyPath(p.clone())));
-        self.actions_box.append(&copy_btn);
+        self.set_preview(icon);
     }
 
-    pub fn inspect_selection(
-        &self,
-        entries: &[FileEntry],
-        current_dir: &Path,
-        item_count: u32,
-        disk: Option<DiskUsage>,
-    ) {
-        if entries.is_empty() {
-            self.inspect_dir(current_dir, item_count, disk);
-            return;
+    fn set_preview(&self, w: &impl IsA<Widget>) {
+        clear(&self.preview);
+        self.preview.append(w);
+    }
+
+    fn row(&self, name: &str, value: &str) {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        let key = Label::builder().label(name).xalign(0.0).yalign(0.0).width_request(82).build();
+        key.add_css_class("dim-label");
+        let value = Label::builder().label(value).xalign(0.0).hexpand(true).wrap(true).selectable(true).build();
+        value.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        row.append(&key);
+        row.append(&value);
+        self.rows.append(&row);
+    }
+
+    fn button(&self, label: &str, icon: &str, action: &str) {
+        let b = Button::builder().icon_name(icon).tooltip_text(label).action_name(action).build();
+        b.set_focus_on_click(false);
+        self.buttons.append(&b);
+    }
+
+    async fn show_location(&self, location: Location, items: u32, turn: u64) {
+        let icon = Image::new();
+        match &location {
+            Location::Trash => icon.set_icon_name(Some("user-trash-symbolic")),
+            Location::Archive { .. } => icon.set_icon_name(Some("package-x-generic-symbolic")),
+            Location::Dir(p) => self.ctx.set_folder_icon(&icon, p, 160),
         }
-        if entries.len() > 1 {
-            let _ = self.reset_cancel();
-            clear_box(&self.preview_box);
-            clear_box(&self.meta_box);
-            clear_box(&self.actions_box);
-
-            let icon = Image::from_icon_name("edit-select-all-symbolic");
-            icon.set_pixel_size(56);
-            icon.set_halign(Align::Center);
-            let frame = GtkBox::new(Orientation::Vertical, 0);
-            frame.add_css_class("thunder-inspector-preview");
-            frame.append(&icon);
-            self.preview_box.append(&frame);
-
-            let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
-            let dirs = entries.iter().filter(|e| e.is_dir).count();
-            let files = entries.len() - dirs;
-
-            self.title_lbl.set_text(&format!("{} items selected", entries.len()));
-            self.subtitle_lbl.set_text(&format!("{dirs} folder(s), {files} file(s)"));
-            add_meta_row(&self.meta_box, "Total Size", &format_bytes(total_bytes));
-
-            let trash_btn = action_btn("Trash", "user-trash-symbolic");
-            let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
-            let cb = self.on_action.clone();
-            trash_btn.connect_clicked(move |_| cb(InspectorAction::Trash(paths.clone())));
-            self.actions_box.append(&trash_btn);
-            return;
-        }
-
-        let entry = entries[0].clone();
-        let cancel = self.reset_cancel();
-        clear_box(&self.preview_box);
-        clear_box(&self.meta_box);
-        clear_box(&self.actions_box);
-
-        let fallback_icon = Image::new();
-        fallback_icon.set_pixel_size(72);
-        fallback_icon.set_halign(Align::Center);
-        let def_col = self.default_folder_color.borrow().clone();
-        let folder_swatch = if entry.is_dir {
-            self.folder_colors.effective_swatch(&entry.path, &def_col)
-        } else {
-            None
-        };
-        if let Some(sw) = folder_swatch {
-            let tex = self.icon_cache.get_or_render(sw, 96);
-            fallback_icon.set_paintable(Some(&tex));
-        } else {
-            fallback_icon.set_icon_name(Some(&entry.icon_name));
-        }
-        let frame = GtkBox::new(Orientation::Vertical, 4);
-        frame.add_css_class("thunder-inspector-preview");
-        frame.append(&fallback_icon);
-        self.preview_box.append(&frame);
-
-        self.title_lbl.set_text(&entry.name);
-        self.subtitle_lbl.set_text(entry.display_type());
-
-        let size_str = if entry.is_dir {
-            "—".to_string()
-        } else {
-            format_bytes(entry.size_bytes)
-        };
-        add_meta_row(&self.meta_box, "Size", &size_str);
-        add_meta_row(&self.meta_box, "Modified", &format_timestamp(entry.modified_ts));
-        add_meta_row(
-            &self.meta_box,
-            "Permissions",
-            &format!("{} ({:04o})", format_mode(entry.mode), entry.mode & 0o7777),
-        );
-        if let Some(sw) = self.folder_colors.explicit_swatch(&entry.path) {
-            add_meta_row(&self.meta_box, "Color Tag", sw.label);
-        }
-        if let Some(target) = &entry.symlink_target {
-            add_meta_row(&self.meta_box, "Target", target);
-        }
-
-        // Quick action buttons
-        let open_btn = action_btn("Open", "document-open-symbolic");
-        {
-            let cb = self.on_action.clone();
-            let e = entry.clone();
-            open_btn.connect_clicked(move |_| cb(InspectorAction::Open(e.clone())));
-        }
-        let ren_btn = action_btn("Rename", "document-edit-symbolic");
-        {
-            let cb = self.on_action.clone();
-            let e = entry.clone();
-            ren_btn.connect_clicked(move |_| cb(InspectorAction::Rename(e.clone())));
-        }
-        let copy_btn = action_btn("Path", "edit-copy-symbolic");
-        {
-            let cb = self.on_action.clone();
-            let p = entry.path.clone();
-            copy_btn.connect_clicked(move |_| cb(InspectorAction::CopyPath(p.clone())));
-        }
-        self.actions_box.append(&open_btn);
-        self.actions_box.append(&ren_btn);
-        self.actions_box.append(&copy_btn);
-
-        // Skip heavy previews on remote mounts or broken symlinks
-        if entry.kind == FileKind::BrokenSymlink || self.runtime.mounts.is_remote_path(&entry.path) {
-            return;
-        }
-
-        let (tx, rx) = async_channel::bounded::<PreviewPayload>(1);
-        let p = entry.path.clone();
-        let is_image = entry.is_image();
-        let is_archive = entry.is_archive();
-        let is_dir = entry.is_dir;
-        let is_text_hint = entry.mime.starts_with("text/")
-            || matches!(
-                entry.mime.as_str(),
-                "application/json" | "application/toml" | "application/xml" | "application/javascript"
-            );
-
-        let rt = self.runtime.clone();
-        rt.spawn(async move {
-            let payload = if is_image {
-                load_image_preview(p).await
-            } else if is_archive {
-                match list_archive_dir(p, String::new()).await {
-                    Ok(items) => {
-                        let names: Vec<String> = items.iter().take(12).map(|i| i.name.clone()).collect();
-                        Some(PreviewPayload::Lines {
-                            label: format!("Archive ({} top items)", items.len()),
-                            lines: names,
-                        })
-                    }
-                    Err(_) => None,
-                }
-            } else if is_dir {
-                let count = tokio::task::spawn_blocking(move || {
-                    std::fs::read_dir(p)
-                        .map(|rd| rd.take(10_000).count())
-                        .unwrap_or(0)
-                })
-                .await
-                .unwrap_or(0);
-                Some(PreviewPayload::DirCount(count))
-            } else if is_text_hint || entry.size_bytes <= 64 * 1024 {
-                load_text_preview(p).await
-            } else {
-                None
-            };
-            if let Some(pl) = payload {
-                let _ = tx.send(pl).await;
+        self.start(&location.title(), &location.display(), &icon);
+        self.row("Items", &items.to_string());
+        self.button("Copy Path", "edit-copy-symbolic", "win.copy-path");
+        let Location::Dir(dir) = location else { return };
+        if let Ok(Ok(du)) = self.ctx.runtime.spawn(query_disk_usage(dir)).await {
+            if self.current(turn) {
+                self.row("Free", &format_bytes(du.available_bytes));
+                self.row("Used", &format_bytes(du.total_bytes.saturating_sub(du.free_bytes)));
+                self.row("Disk Size", &format_bytes(du.total_bytes));
             }
+        }
+    }
+
+    fn show_many(&self, entries: &[Rc<FileEntry>]) {
+        let dirs = entries.iter().filter(|e| e.is_dir).count();
+        let parts: Vec<String> = [(dirs, "folder"), (entries.len() - dirs, "file")]
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}{}", if *n == 1 { "" } else { "s" }))
+            .collect();
+        let icon = Image::from_icon_name("edit-select-all-symbolic");
+        self.start(&format!("{} items selected", entries.len()), &parts.join(", "), &icon);
+        if dirs < entries.len() {
+            // What is inside of folders is not known here. Properties adds it up.
+            let total = entries.iter().filter(|e| !e.is_dir).map(|e| e.size_bytes).sum();
+            self.row(if dirs > 0 { "Files Only" } else { "Total Size" }, &format_bytes(total));
+        }
+        if entries.iter().all(|e| e.kind != FileKind::ArchiveEntry) {
+            self.button("Rename All", "document-edit-symbolic", "win.rename");
+            self.button("Copy Paths", "edit-copy-symbolic", "win.copy-path");
+            self.button("Move to Trash", "user-trash-symbolic", "win.trash");
+        }
+    }
+
+    async fn show_entry(&self, e: &FileEntry, turn: u64) {
+        let icon = Image::new();
+        if e.is_dir && e.kind != FileKind::ArchiveEntry {
+            self.ctx.set_folder_icon(&icon, &e.path, 160);
+        } else {
+            icon.set_from_gicon(&self.ctx.icon_for(e));
+        }
+        self.start(&e.name, &e.display_type(), &icon);
+        if !e.is_dir {
+            self.row("Size", &format_bytes(e.size_bytes));
+        }
+        if e.modified_ts != UNKNOWN_TIME {
+            self.row("Modified", &format_timestamp(e.modified_ts));
+        }
+        if let Some(target) = &e.symlink_target {
+            self.row("Link To", target);
+        }
+        self.button("Open", "document-open-symbolic", "win.open");
+        if e.kind == FileKind::ArchiveEntry {
+            return;
+        }
+        self.row("Permissions", &format!("{} ({:03o})", format_mode(e.mode), e.mode & 0o7777));
+        if let Some(color) = self.ctx.folder_colors.explicit_swatch(&e.path).filter(|_| e.is_dir) {
+            self.row("Color", color.label);
+        }
+        self.button("Rename", "document-edit-symbolic", "win.rename");
+        self.button("Copy Path", "edit-copy-symbolic", "win.copy-path");
+        self.button("Move to Trash", "user-trash-symbolic", "win.trash");
+        let readable = matches!(e.kind, FileKind::Regular | FileKind::Symlink | FileKind::Directory);
+        if !readable || self.ctx.runtime.mounts.is_remote_path(&e.path) {
+            return;
+        }
+        if e.is_dir {
+            self.show_folder(&e.path, turn).await;
+        } else if e.is_archive() {
+            self.show_archive(&e.path, turn).await;
+        } else if e.supports_thumbnail() {
+            self.show_picture(e, turn).await;
+        } else {
+            self.show_text(e, turn).await;
+        }
+    }
+
+    async fn show_folder(&self, path: &Path, turn: u64) {
+        let dir = path.to_path_buf();
+        let names = self.ctx.blocking(move || {
+            let mut names: Vec<(bool, String)> = std::fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .map(|e| (!e.file_type().is_ok_and(|t| t.is_dir()), e.file_name().to_string_lossy().into_owned()))
+                .collect();
+            names.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| crate::fs::natural_cmp(&a.1, &b.1)));
+            Some(names)
         });
-
-        let preview_box = self.preview_box.clone();
-        let meta_box = self.meta_box.clone();
-        glib::spawn_future_local(async move {
-            if let Ok(payload) = rx.recv().await {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                match payload {
-                    PreviewPayload::Image {
-                        width,
-                        height,
-                        rgba,
-                        orig_dims,
-                        exif_date,
-                        exif_model,
-                    } => {
-                        clear_box(&preview_box);
-                        let bytes = glib::Bytes::from_owned(rgba);
-                        let tex = gdk::MemoryTexture::new(
-                            width as i32,
-                            height as i32,
-                            gdk::MemoryFormat::R8g8b8a8,
-                            &bytes,
-                            (width * 4) as usize,
-                        );
-                        let pic = Picture::for_paintable(&tex);
-                        pic.set_can_shrink(true);
-                        pic.set_height_request(175);
-                        pic.set_content_fit(gtk4::ContentFit::Contain);
-                        let card = GtkBox::new(Orientation::Vertical, 0);
-                        card.add_css_class("thunder-inspector-preview");
-                        card.append(&pic);
-                        preview_box.append(&card);
-
-                        if let Some((ow, oh)) = orig_dims {
-                            add_meta_row(&meta_box, "Dimensions", &format!("{ow} × {oh}"));
-                        }
-                        if let Some(d) = exif_date {
-                            add_meta_row(&meta_box, "Captured", &d);
-                        }
-                        if let Some(m) = exif_model {
-                            add_meta_row(&meta_box, "Camera", &m);
-                        }
-                    }
-                    PreviewPayload::Text(snippet) => {
-                        clear_box(&preview_box);
-                        let tv = TextView::new();
-                        tv.set_editable(false);
-                        tv.set_cursor_visible(false);
-                        tv.set_monospace(true);
-                        tv.set_wrap_mode(WrapMode::WordChar);
-                        tv.add_css_class("thunder-inspector-text");
-                        tv.buffer().set_text(&snippet);
-                        let sc = ScrolledWindow::new();
-                        sc.set_height_request(175);
-                        sc.set_child(Some(&tv));
-                        preview_box.append(&sc);
-                    }
-                    PreviewPayload::Lines { label, lines } => {
-                        add_meta_row(&meta_box, "Contents", &label);
-                        if !lines.is_empty() {
-                            clear_box(&preview_box);
-                            let tv = TextView::new();
-                            tv.set_editable(false);
-                            tv.set_cursor_visible(false);
-                            tv.set_monospace(true);
-                            tv.add_css_class("thunder-inspector-text");
-                            tv.buffer().set_text(&lines.join("\n"));
-                            let sc = ScrolledWindow::new();
-                            sc.set_height_request(140);
-                            sc.set_child(Some(&tv));
-                            preview_box.append(&sc);
-                        }
-                    }
-                    PreviewPayload::DirCount(n) => {
-                        add_meta_row(&meta_box, "Children", &format!("{n} item(s)"));
-                    }
-                }
+        if let Some(Some(names)) = names.await {
+            if self.current(turn) {
+                self.row("Contains", &crate::fs::ops::count_items(names.len()));
             }
+        }
+    }
+
+    async fn show_archive(&self, path: &Path, turn: u64) {
+        let now = self.turn.clone();
+        let listing = list_archive_dir(path.to_path_buf(), String::new(), move || now.load(Ordering::Relaxed) == turn);
+        let Ok(Ok(items)) = self.ctx.runtime.spawn(listing).await else { return };
+        if !self.current(turn) {
+            return;
+        }
+        self.row("Contains", &format!("{} at the top level", crate::fs::ops::count_items(items.len())));
+        let mut lines: Vec<String> =
+            items.iter().take(ARCHIVE_NAMES).map(|i| format!("{}{}", i.name, if i.is_dir { "/" } else { "" })).collect();
+        if items.len() > ARCHIVE_NAMES {
+            lines.push("…".into());
+        }
+        if !lines.is_empty() {
+            self.set_preview(&text_view(&lines.join("\n")));
+        }
+    }
+
+    async fn show_picture(&self, e: &FileEntry, turn: u64) {
+        let (thumbs, path) = (self.ctx.runtime.thumbs.clone(), e.path.clone());
+        let image = self.ctx.runtime.spawn(async move { thumbs.request_sized(path, 512).await }).await;
+        if !self.current(turn) {
+            return;
+        }
+        if let Ok(Ok(t)) = image {
+            let picture = Picture::for_paintable(&texture_from_rgba(t.width, t.height, t.rgba));
+            picture.set_content_fit(ContentFit::ScaleDown);
+            picture.set_height_request(200);
+            self.set_preview(&picture);
+        }
+        if e.is_image() {
+            let path = e.path.clone();
+            let info: MediaMetadata = self.ctx.blocking(move || read_media_metadata(&path)).await.unwrap_or_default();
+            if !self.current(turn) {
+                return;
+            }
+            if let (Some(w), Some(h)) = (info.width, info.height) {
+                self.row("Dimensions", &format!("{w} × {h}"));
+            }
+            if let Some(date) = &info.exif_date {
+                self.row("Taken", date);
+            }
+            let camera: Vec<&str> = [&info.exif_make, &info.exif_model].into_iter().flatten().map(String::as_str).collect();
+            if !camera.is_empty() {
+                self.row("Camera", &camera.join(" "));
+            }
+        }
+    }
+
+    async fn show_text(&self, e: &FileEntry, turn: u64) {
+        let (path, name, mime) = (e.path.clone(), e.name.clone(), e.mime.clone());
+        let found = self.ctx.blocking(move || {
+            let mime = sniff_mime_sync(&path, &name).unwrap_or(mime);
+            let text = if is_text_type(&mime) { read_start(&path) } else { None };
+            (mime, text)
         });
+        let Some((mime, text)) = found.await else { return };
+        if !self.current(turn) {
+            return;
+        }
+        if e.kind == FileKind::Regular {
+            self.subtitle.set_text(&type_description(&mime));
+        }
+        if let Some(text) = text {
+            self.set_preview(&text_view(&text));
+        }
     }
 }
 
-enum PreviewPayload {
-    Image {
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-        orig_dims: Option<(u32, u32)>,
-        exif_date: Option<String>,
-        exif_model: Option<String>,
-    },
-    Text(String),
-    Lines {
-        label: String,
-        lines: Vec<String>,
-    },
-    DirCount(usize),
+/// The first part of a text file. Never waits on pipes and devices.
+fn read_start(path: &PathBuf) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(TEXT_BYTES as u64).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() || buf.contains(&0) {
+        return None;
+    }
+    // The end may fall inside of a character.
+    let len = match std::str::from_utf8(&buf) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => buf.len(),
+    };
+    Some(String::from_utf8_lossy(&buf[..len]).into_owned())
 }
 
-async fn load_image_preview(path: PathBuf) -> Option<PreviewPayload> {
-    tokio::task::spawn_blocking(move || {
-        let meta = std::fs::metadata(&path).ok()?;
-        if !meta.is_file() || meta.len() > PREVIEW_MAX_IMAGE_BYTES {
-            return None;
-        }
-        let dims = ImageReader::open(&path)
-            .ok()?
-            .with_guessed_format()
-            .ok()?
-            .into_dimensions()
-            .ok()?;
-        if dims.0 == 0 || dims.1 == 0 || dims.0 > PREVIEW_MAX_IMAGE_DIM || dims.1 > PREVIEW_MAX_IMAGE_DIM {
-            return None;
-        }
-        let img = ImageReader::open(&path)
-            .ok()?
-            .with_guessed_format()
-            .ok()?
-            .decode()
-            .ok()?;
-        let scaled = img.resize(260, 220, FilterType::Triangle).to_rgba8();
-        let media = read_media_metadata(&path);
-        Some(PreviewPayload::Image {
-            width: scaled.width(),
-            height: scaled.height(),
-            rgba: scaled.into_raw(),
-            orig_dims: Some(dims),
-            exif_date: media.exif_date,
-            exif_model: media.exif_model,
-        })
-    })
-    .await
-    .ok()
-    .flatten()
+fn text_view(text: &str) -> ScrolledWindow {
+    let view = TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(WrapMode::WordChar).build();
+    view.add_css_class("thunder-inspector-text");
+    view.buffer().set_text(text);
+    ScrolledWindow::builder().height_request(220).child(&view).build()
 }
 
-async fn load_text_preview(path: PathBuf) -> Option<PreviewPayload> {
-    tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-        let mut f = std::fs::File::open(&path).ok()?;
-        let mut buf = vec![0u8; PREVIEW_MAX_TEXT_BYTES];
-        let n = f.read(&mut buf).ok()?;
-        if n == 0 || buf[..n].contains(&0) {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-        Some(PreviewPayload::Text(text))
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-fn add_meta_row(container: &GtkBox, key: &str, value: &str) {
-    let row = GtkBox::new(Orientation::Horizontal, 8);
-    let kl = Label::new(Some(key));
-    kl.set_xalign(0.0);
-    kl.add_css_class("dim-label");
-    kl.set_width_request(82);
-    let vl = Label::new(Some(value));
-    vl.set_xalign(0.0);
-    vl.set_hexpand(true);
-    vl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
-    vl.set_selectable(true);
-    row.append(&kl);
-    row.append(&vl);
-    container.append(&row);
-}
-
-fn action_btn(label: &str, icon: &str) -> Button {
-    let btn = Button::new();
-    let row = GtkBox::new(Orientation::Horizontal, 4);
-    let img = Image::from_icon_name(icon);
-    let lbl = Label::new(Some(label));
-    row.append(&img);
-    row.append(&lbl);
-    btn.set_child(Some(&row));
-    btn.set_hexpand(true);
-    btn
-}
-
-fn clear_box(b: &GtkBox) {
+fn clear(b: &GtkBox) {
     while let Some(c) = b.first_child() {
         b.remove(&c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_only_the_start_of_real_text_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.txt");
+        std::fs::write(&file, "é".repeat(TEXT_BYTES) + "x").unwrap();
+        assert_eq!(read_start(&file).unwrap(), "é".repeat(TEXT_BYTES / 2));
+        std::fs::write(&file, format!("x{}", "é".repeat(TEXT_BYTES))).unwrap();
+        assert_eq!(read_start(&file).unwrap(), format!("x{}", "é".repeat(TEXT_BYTES / 2 - 1)));
+        std::fs::write(&file, b"a\0b").unwrap();
+        assert!(read_start(&file).is_none());
+        let pipe = tmp.path().join("pipe");
+        let c = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(read_start(&pipe).is_none());
     }
 }
