@@ -35,6 +35,8 @@ use crate::ui::pathbar::{PathBar, PathBarAction};
 const LIST_SIZES: [i32; 7] = [16, 20, 24, 32, 40, 48, 64];
 const GRID_SIZES: [i32; 8] = [48, 64, 80, 96, 128, 160, 192, 256];
 const MAX_HISTORY: usize = 100;
+/// Dropping a list this long frees enough memory to be worth handing back.
+const TRIM_AFTER: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -291,7 +293,6 @@ impl FilePane {
             .collect();
         let grid_view = GridView::new(None::<MultiSelection>, None::<gtk4::ListItemFactory>);
         grid_view.set_enable_rubberband(true);
-        grid_view.set_max_columns(60);
         grid_view.set_single_click_activate(ctx.cfg.single_click);
         let scroll = ScrolledWindow::builder().vexpand(true).hexpand(true).build();
 
@@ -427,6 +428,14 @@ impl FilePane {
             #[weak(rename_to = pane)]
             self,
             move |_, pos| pane.activate(pos)
+        ));
+        self.scroll.hadjustment().connect_changed(glib::clone!(
+            #[weak(rename_to = pane)]
+            self,
+            // Later: the new width is reported in the middle of laying the window out.
+            move |_| {
+                glib::idle_add_local_once(move || pane.fit_grid_columns());
+            }
         ));
         if let Some(sorter) = self.column_view.sorter().and_downcast::<gtk4::ColumnViewSorter>() {
             sorter.connect_changed(glib::clone!(
@@ -842,8 +851,27 @@ impl FilePane {
         if self.has_focus() {
             self.rest_focus();
         }
+        let n = self.store.n_items();
         self.store.remove_all();
         self.by_path.borrow_mut().clear();
+        self.release_memory(n as usize);
+    }
+
+    /// Gives memory back to the system after a long list was dropped. Otherwise the allocator keeps
+    /// it, and the program stays as large as its largest folder made it.
+    fn release_memory(&self, dropped: usize) {
+        thread_local!(static QUEUED: Cell<bool> = const { Cell::new(false) });
+        if dropped < TRIM_AFTER || QUEUED.replace(true) {
+            return;
+        }
+        let runtime = self.ctx.runtime.clone();
+        // Once the views have let go of the items too.
+        glib::timeout_add_local_once(Duration::from_secs(1), move || {
+            QUEUED.set(false);
+            // SAFETY: only hands unused memory back; it is safe to call from any thread.
+            #[cfg(target_env = "gnu")]
+            runtime.spawn_blocking(|| unsafe { libc::malloc_trim(0) });
+        });
     }
 
     /// Lists the location from the beginning.
@@ -1169,6 +1197,7 @@ impl FilePane {
                 map.remove(p);
             });
         }
+        self.release_memory(gone.len());
         let is_gone = |i: u32| {
             self.store.item(i).and_downcast::<ThunderFileObject>().is_some_and(|o| o.with_entry(|e| gone.contains(&e.path)))
         };
@@ -1885,6 +1914,22 @@ impl FilePane {
             }
             ViewMode::Grid => self.grid_view.set_factory(Some(&make(CellKind::Grid, self.icon_grid.get()))),
             ViewMode::Compact => self.grid_view.set_factory(Some(&make(CellKind::Compact, self.icon_list.get()))),
+        }
+        self.fit_grid_columns();
+    }
+
+    /// GTK builds about thirty rows of cells for every column a grid is allowed to have, on
+    /// screen or not. So the limit follows the width: as many as the narrowest cell could fit.
+    fn fit_grid_columns(&self) {
+        let narrowest = match self.view.get() {
+            ViewMode::Grid => self.icon_grid.get().max(64),
+            ViewMode::Compact => 140,
+            ViewMode::List => return,
+        };
+        let width = self.scroll.hadjustment().page_size() as i32;
+        let columns = (width / narrowest).max(1) as u32;
+        if width > 0 && self.grid_view.max_columns() != columns {
+            self.grid_view.set_max_columns(columns);
         }
     }
 

@@ -218,6 +218,7 @@ impl FileCell {
         });
         imp.handler.replace(Some(id));
         imp.item.replace(Some(obj.clone()));
+        obj.set_shown(true);
         if imp.kind.get().is_some_and(|k| !matches!(k, CellKind::Text(_))) {
             list_item.set_accessible_label(&obj.entry().name);
         }
@@ -229,6 +230,7 @@ impl FileCell {
         let old = imp.item.take();
         if let (Some(obj), Some(id)) = (old, imp.handler.take()) {
             obj.disconnect(id);
+            obj.set_shown(false);
         }
         imp.list_item.set(None);
     }

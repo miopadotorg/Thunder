@@ -1,5 +1,6 @@
 // src/ui/thumbs.rs — Loads thumbnails and folder item counts for the items on screen
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::Path;
 
 use gtk4::gdk;
@@ -12,6 +13,44 @@ use crate::ui::file_object::{ChildCount, ThunderFileObject};
 
 /// A little more than the engine's workers, so that they never wait for the main thread.
 const PARALLEL: usize = 6;
+
+/// Memory that thumbnails may take. Those off screen make room, oldest first; reading one again
+/// from the cache on disk is quick.
+const KEPT_BYTES: usize = 32 << 20;
+
+/// The thumbnails that are in memory.
+#[derive(Default)]
+struct Kept {
+    items: VecDeque<(glib::WeakRef<ThunderFileObject>, usize)>,
+    bytes: usize,
+}
+
+impl Kept {
+    fn add(&mut self, obj: &ThunderFileObject, bytes: usize, limit: usize) {
+        // One made again, for a changed file or a larger size, takes the place of the old one.
+        if let Some(i) = self.items.iter().position(|(o, _)| o.upgrade().as_ref() == Some(obj)) {
+            self.bytes -= self.items.remove(i).map_or(0, |(_, size)| size);
+        }
+        self.items.push_back((obj.downgrade(), bytes));
+        self.bytes += bytes;
+        // Once round is enough: what is on screen stays, even over the limit.
+        for _ in 0..self.items.len() {
+            if self.bytes <= limit {
+                break;
+            }
+            let Some((weak, size)) = self.items.pop_front() else { break };
+            match weak.upgrade() {
+                Some(o) if o.is_shown() => self.items.push_back((weak, size)),
+                gone => {
+                    if let Some(o) = gone {
+                        o.drop_thumbnail();
+                    }
+                    self.bytes -= size;
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Want {
@@ -31,11 +70,12 @@ pub struct ThumbQueue {
     runtime: RuntimeHub,
     waiting: RefCell<Vec<Task>>,
     active: Cell<usize>,
+    kept: RefCell<Kept>,
 }
 
 impl ThumbQueue {
     pub fn new(runtime: RuntimeHub) -> Self {
-        Self { runtime, waiting: RefCell::default(), active: Cell::new(0) }
+        Self { runtime, waiting: RefCell::default(), active: Cell::new(0), kept: RefCell::default() }
     }
 }
 
@@ -104,7 +144,11 @@ impl AppContext {
                     return;
                 }
                 match result {
-                    Ok(Ok(img)) => task.obj.set_thumbnail(Some(texture_from_rgba(img.width, img.height, img.rgba))),
+                    Ok(Ok(img)) => {
+                        let bytes = img.rgba.len();
+                        task.obj.set_thumbnail(Some(texture_from_rgba(img.width, img.height, img.rgba)));
+                        self.thumbs.kept.borrow_mut().add(&task.obj, bytes, KEPT_BYTES);
+                    }
                     // Probably still being written or downloaded.
                     _ if entry.modified_ts + 5 > glib::real_time() / 1_000_000 => {
                         task.obj.mark_thumbnail_requested(0);
@@ -125,5 +169,36 @@ impl AppContext {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::scanner::build_entry;
+
+    #[test]
+    fn thumbnails_off_screen_make_room_oldest_first() {
+        let items: Vec<_> = (0..4)
+            .map(|i| {
+                let obj = ThunderFileObject::new(build_entry(format!("/{i}.png").into(), None, false, &mut 0));
+                obj.mark_thumbnail_requested(128);
+                obj
+            })
+            .collect();
+        let dropped = |i: usize| items[i].needs_thumbnail(128);
+        let mut kept = Kept::default();
+        items[0].set_shown(true);
+        kept.add(&items[0], 10, 25);
+        kept.add(&items[1], 10, 25);
+        kept.add(&items[1], 10, 25);
+        assert_eq!(kept.bytes, 20, "a thumbnail made again is counted once");
+        kept.add(&items[2], 10, 25);
+        assert!(!dropped(0) && dropped(1) && !dropped(2), "the oldest one off screen goes");
+        items[2].set_shown(true);
+        items[3].set_shown(true);
+        kept.add(&items[3], 10, 25);
+        assert!(!dropped(0) && !dropped(2) && !dropped(3), "what is on screen stays");
+        assert_eq!(kept.bytes, 30);
     }
 }

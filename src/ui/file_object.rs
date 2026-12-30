@@ -40,6 +40,8 @@ mod imp {
         pub thumbnail: RefCell<Option<gdk::Texture>>,
         /// Size in pixels the thumbnail was last asked for in, 0 if never.
         pub thumbnail_px: Cell<u32>,
+        /// How many cells show this item right now.
+        pub shown: Cell<u32>,
         pub child_count: Cell<ChildCount>,
         pub retry_scheduled: Cell<bool>,
     }
@@ -124,6 +126,22 @@ impl ThunderFileObject {
 
     pub fn mark_thumbnail_requested(&self, px: u32) {
         self.imp().thumbnail_px.set(px);
+    }
+
+    /// Forgets the thumbnail of an item that is off screen; it is asked for again when shown.
+    pub fn drop_thumbnail(&self) {
+        self.imp().thumbnail.replace(None);
+        self.imp().thumbnail_px.set(0);
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.imp().shown.get() > 0
+    }
+
+    /// Counts the cells that show this item.
+    pub fn set_shown(&self, shown: bool) {
+        let n = &self.imp().shown;
+        n.set(if shown { n.get() + 1 } else { n.get().saturating_sub(1) });
     }
 
     pub fn child_count(&self) -> ChildCount {
