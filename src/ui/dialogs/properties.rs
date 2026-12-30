@@ -125,13 +125,15 @@ pub fn open_properties_dialog(ctx: &AppContext, parent: Option<&Window>, entries
         if one && first.mode != 0 {
             table.add("Permissions", &format_mode(first.mode));
         }
-        return finish(&win, &root);
+        return finish(&win, &root, &button_row());
     }
 
     // Everything else has to be read from the disk first.
     let permissions = GtkBox::new(Orientation::Vertical, 10);
     root.append(&permissions);
     let (ctx, parent) = (ctx.clone(), win.downgrade());
+    let buttons = button_row();
+    let row = buttons.clone();
     glib::spawn_future_local(async move {
         let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
         let read = ctx.blocking(move || paths.iter().map(|p| read_attributes(p)).collect::<Result<Vec<_>, _>>()).await;
@@ -157,7 +159,7 @@ pub fn open_properties_dialog(ctx: &AppContext, parent: Option<&Window>, entries
                         table.add("Volume", &text);
                     }
                 }
-                add_permissions(&ctx, &permissions, &entries, &attrs);
+                add_permissions(&ctx, &permissions, &row, &entries, &attrs);
             }
             Some(Err(e)) => permissions.append(&label_dim(&e.to_string())),
             None => {}
@@ -166,19 +168,18 @@ pub fn open_properties_dialog(ctx: &AppContext, parent: Option<&Window>, entries
             add_file_details(&ctx, &table, &kind, &icon, &first).await;
         }
     });
-    finish(&win, &root);
+    finish(&win, &root, &buttons);
 }
 
-fn finish(win: &Window, root: &GtkBox) {
-    let row = button_row();
+fn finish(win: &Window, root: &GtkBox, row: &GtkBox) {
     let close = Button::with_label("Close");
     close.connect_clicked(glib::clone!(
         #[weak]
         win,
         move |_| win.close()
     ));
-    row.append(&close);
-    root.append(&row);
+    row.prepend(&close);
+    root.append(row);
     win.present();
     close.grab_focus();
 }
@@ -297,7 +298,7 @@ fn add_open_with(ctx: &AppContext, table: &Table, entry: &FileEntry) {
     table.add_widget("Opens with", &choice);
 }
 
-fn add_permissions(ctx: &AppContext, area: &GtkBox, entries: &[FileEntry], attrs: &[Attributes]) {
+fn add_permissions(ctx: &AppContext, area: &GtkBox, buttons: &GtkBox, entries: &[FileEntry], attrs: &[Attributes]) {
     // Permissions of a link are those of its target, which may be anywhere.
     let editable: Vec<PathBuf> =
         entries.iter().zip(attrs).filter(|(e, _)| e.symlink_target.is_none()).map(|(e, _)| e.path.clone()).collect();
@@ -340,15 +341,13 @@ fn add_permissions(ctx: &AppContext, area: &GtkBox, entries: &[FileEntry], attrs
     let status = label_dim("");
     status.set_wrap(true);
     status.set_max_width_chars(50);
-    status.set_hexpand(true);
+    status.set_visible(false);
     let apply = Button::with_label("Apply");
     Style::Suggested.apply(&apply);
     apply.set_sensitive(false);
-    let row = GtkBox::new(Orientation::Horizontal, 8);
-    row.append(&status);
-    row.append(&apply);
-    row.set_visible(may_change);
-    area.append(&row);
+    area.append(&status);
+    apply.set_visible(may_change);
+    buttons.append(&apply);
 
     let checks = Rc::new(checks);
     let read = {
@@ -392,6 +391,7 @@ fn add_permissions(ctx: &AppContext, area: &GtkBox, entries: &[FileEntry], attrs
     apply.connect_clicked(move |apply| {
         apply.set_sensitive(false);
         status.set_text("Changing…");
+        status.set_visible(true);
         let (change, deep, paths) = (read(), recursive.is_active(), editable.clone());
         let (ctx, status, apply, modes) = (ctx.clone(), status.clone(), apply.clone(), modes.clone());
         glib::spawn_future_local(async move {

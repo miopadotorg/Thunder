@@ -322,6 +322,7 @@ async fn trash_on_another_disk_stays_there_and_restores() {
     assert_eq!(p.status, JobStatus::Completed, "{p:?}");
     assert!(!f.exists());
     let root = thunder_fm::fs::trash::trash_root_for(far.path(), &home);
+    assert_eq!(m.history.next_arrivals(false), vec![f.clone()], "what undo will bring back");
     m.history.undo().await.unwrap();
     assert_eq!(read(&f), "data");
 

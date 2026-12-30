@@ -688,7 +688,7 @@ impl ThunderWindow {
             self,
             move |_| {
                 me.hide_toast();
-                me.ctx.undo(false);
+                me.undo(false);
             }
         ));
         toast_close.connect_clicked(glib::clone!(

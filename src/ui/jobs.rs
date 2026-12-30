@@ -151,11 +151,13 @@ impl AppContext {
         }
     }
 
-    pub fn undo(&self, redo: bool) {
+    /// `then` gets the places where items showed up again.
+    pub fn undo(&self, redo: bool, then: impl FnOnce(Vec<PathBuf>) + 'static) {
         let ctx = self.clone();
         glib::spawn_future_local(async move {
             let ops = ctx.runtime.ops.clone();
             let moves = ops.history.next_moves(redo);
+            let arrivals = ops.history.next_arrivals(redo);
             let task = ctx.runtime.spawn(async move {
                 if redo { ops.history.redo().await } else { ops.history.undo().await }
             });
@@ -163,6 +165,7 @@ impl AppContext {
                 Ok(Ok(Some((label, dirty)))) => {
                     ctx.items_renamed(moves);
                     dirty.into_iter().for_each(|d| ctx.events.emit(&AppEvent::DirDirty(d)));
+                    then(arrivals);
                     format!("{} {label}", if redo { "Redid" } else { "Undid" })
                 }
                 Ok(Ok(None)) => format!("Nothing to {}", if redo { "redo" } else { "undo" }),

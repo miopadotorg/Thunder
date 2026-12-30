@@ -948,7 +948,7 @@ impl FilePane {
                                     let items = b.into_iter().map(|e| {
                                         let up = e.path.parent().unwrap_or(&root);
                                         let location = up.strip_prefix(&root).unwrap_or(up).to_string_lossy();
-                                        let location = if location.is_empty() { ".".into() } else { location.into_owned() };
+                                        let location = if location.is_empty() { "This folder".into() } else { location.into_owned() };
                                         (e, Some(Origin { location, ..Default::default() }))
                                     });
                                     tx.send(Loaded::Items(items.collect())).await

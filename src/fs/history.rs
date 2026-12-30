@@ -67,6 +67,15 @@ impl UndoEntry {
         }
     }
 
+    /// Original paths of the items this entry moved to the trash.
+    fn trashed(&self, out: &mut Vec<PathBuf>) {
+        match self {
+            UndoEntry::Trash { items, .. } => out.extend(items.iter().map(|(orig, _)| orig.clone())),
+            UndoEntry::Group(entries) => entries.iter().for_each(|e| e.trashed(out)),
+            _ => {}
+        }
+    }
+
     fn is_empty(&self) -> bool {
         match self {
             UndoEntry::BulkRename { pairs }
@@ -187,6 +196,18 @@ impl UndoHistory {
             moves.iter_mut().for_each(|(from, to)| std::mem::swap(from, to));
         }
         moves
+    }
+
+    /// Where items are going to show up after the next undo or redo: the targets of its moves,
+    /// and what it takes out of the trash.
+    pub fn next_arrivals(&self, redo: bool) -> Vec<PathBuf> {
+        let mut arrivals: Vec<PathBuf> = self.next_moves(redo).into_iter().map(|(_, to)| to).collect();
+        if !redo {
+            if let Some(r) = self.inner.undo.lock().last() {
+                r.entry.trashed(&mut arrivals);
+            }
+        }
+        arrivals
     }
 
     pub fn peek_undo_label(&self) -> Option<&'static str> {

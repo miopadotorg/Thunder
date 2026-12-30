@@ -209,8 +209,8 @@ impl ThunderWindow {
             w.ctx.submit(FileOpKind::Restore { items: w.pane().selected_paths() });
         });
         self.add("empty-trash", |w| w.empty_trash());
-        self.add("undo", |w| w.ctx.undo(false));
-        self.add("redo", |w| w.ctx.undo(true));
+        self.add("undo", |w| w.undo(false));
+        self.add("redo", |w| w.undo(true));
         self.add("compress", |w| w.compress());
         self.add("extract", |w| {
             let Some((archives, dest_dir)) = w.archives() else { return };
@@ -501,6 +501,18 @@ impl ThunderWindow {
             let here = pane.location();
             if job.results.iter().any(|r| r.parent() == here.folder()) {
                 pane.select_when_there(job.results.clone());
+            }
+        });
+    }
+
+    /// Undoes or redoes, and selects what came back into the folder on screen.
+    pub(super) fn undo(&self, redo: bool) {
+        let pane = self.pane();
+        self.ctx.undo(redo, move |mut arrivals| {
+            let here = pane.location();
+            arrivals.retain(|p| p.parent() == here.folder());
+            if !arrivals.is_empty() {
+                pane.select_when_there(arrivals);
             }
         });
     }
