@@ -2,7 +2,7 @@
 Version=1.0
 Name=Thunder
 GenericName=File Manager
-Comment=Ultra-fast native GTK4 dual-pane file manager
+Comment=Browse, copy and organize files
 Keywords=files;folders;file manager;thunar;thunder;archive;rename;
 Exec=@BIN@ %U
 TryExec=@BIN@

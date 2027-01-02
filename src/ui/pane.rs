@@ -34,6 +34,7 @@ use crate::ui::pathbar::{PathBar, PathBarAction};
 
 const LIST_SIZES: [i32; 7] = [16, 20, 24, 32, 40, 48, 64];
 const GRID_SIZES: [i32; 8] = [48, 64, 80, 96, 128, 160, 192, 256];
+const EMPTY: &str = "This folder is empty";
 const MAX_HISTORY: usize = 100;
 /// Dropping a list this long frees enough memory to be worth handing back.
 const TRIM_AFTER: usize = 1000;
@@ -135,6 +136,8 @@ pub struct PaneInner {
     ctx: AppContext,
     pub widget: GtkBox,
     pathbar: OnceCell<PathBar>,
+    /// How many items there are, beside the name of the folder.
+    path_sum: Label,
     tabbar: ScrolledWindow,
     tab_box: GtkBox,
     filter_bar: GtkBox,
@@ -163,6 +166,8 @@ pub struct PaneInner {
     sort: Rc<Cell<Sort>>,
     selection: MultiSelection,
     by_path: RefCell<HashMap<PathBuf, ThunderFileObject>>,
+    /// Size of the largest file, which the bars in the size column are measured by.
+    largest: Rc<Cell<u64>>,
 
     tabs: RefCell<Vec<Tab>>,
     active: Cell<usize>,
@@ -240,7 +245,7 @@ impl FilePane {
         widget.set_vexpand(true);
 
         // Tabs
-        let tab_box = GtkBox::new(Orientation::Horizontal, 4);
+        let tab_box = GtkBox::new(Orientation::Horizontal, 0);
         let tabbar = ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::External)
             .vscrollbar_policy(gtk4::PolicyType::Never)
@@ -264,7 +269,7 @@ impl FilePane {
 
         // Notice above the files, for archives and the trash
         let banner = GtkBox::new(Orientation::Horizontal, 8);
-        banner.add_css_class("thunder-archive-banner");
+        banner.add_css_class("thunder-notice");
         let banner_label = Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk4::pango::EllipsizeMode::Middle).build();
         let banner_buttons = GtkBox::new(Orientation::Horizontal, 6);
         banner.append(&banner_label);
@@ -325,6 +330,7 @@ impl FilePane {
             ctx: ctx.clone(),
             widget,
             pathbar: OnceCell::new(),
+            path_sum: Label::builder().css_classes(["thunder-path-sum"]).build(),
             tabbar,
             tab_box,
             filter_bar,
@@ -351,6 +357,7 @@ impl FilePane {
             sort,
             selection,
             by_path: RefCell::default(),
+            largest: Rc::default(),
             tabs: RefCell::new(tabs),
             active: Cell::new(active),
             closed: RefCell::default(),
@@ -384,9 +391,10 @@ impl FilePane {
                 }
             ),
         );
-        let path_row = GtkBox::new(Orientation::Horizontal, 0);
+        let path_row = GtkBox::new(Orientation::Horizontal, 10);
         path_row.add_css_class("thunder-path-row");
         path_row.append(&pathbar.widget);
+        path_row.append(&pane.path_sum);
         let _ = pane.pathbar.set(pathbar);
         for w in [pane.tabbar.upcast_ref::<gtk4::Widget>(), path_row.upcast_ref(), pane.filter_bar.upcast_ref()] {
             pane.widget.append(w);
@@ -854,6 +862,7 @@ impl FilePane {
         let n = self.store.n_items();
         self.store.remove_all();
         self.by_path.borrow_mut().clear();
+        self.largest.set(0);
         self.release_memory(n as usize);
     }
 
@@ -1102,6 +1111,7 @@ impl FilePane {
         }
         self.remove_items(&gone);
         self.add_items(new);
+        self.measure();
         if moved {
             self.sorter.changed(SorterChange::Different);
         }
@@ -1128,6 +1138,25 @@ impl FilePane {
         moved
     }
 
+    /// Finds the largest file again, and draws the bars anew if it has changed.
+    fn measure(&self) {
+        let size = |o: &ThunderFileObject| o.with_entry(|e| if e.is_dir { 0 } else { e.size_bytes });
+        let largest = self.by_path.borrow().values().map(size).max().unwrap_or(0);
+        self.set_largest(largest);
+    }
+
+    fn set_largest(&self, size: u64) {
+        if self.largest.replace(size) != size {
+            self.touch_shown();
+        }
+    }
+
+    /// Draws the items on screen again.
+    fn touch_shown(&self) {
+        let shown: Vec<_> = self.by_path.borrow().values().filter(|o| o.is_shown()).cloned().collect();
+        shown.iter().for_each(ThunderFileObject::touch);
+    }
+
     /// Sorts many items in the background, so that the list only has to merge them.
     async fn sorted(&self, mut items: Vec<Item>) -> Vec<Item> {
         if items.len() < 1000 {
@@ -1142,6 +1171,8 @@ impl FilePane {
     }
 
     fn add_items(&self, items: Vec<Item>) {
+        let largest = items.iter().filter(|(e, _)| !e.is_dir).map(|(e, _)| e.size_bytes).max().unwrap_or(0);
+        self.set_largest(largest.max(self.largest.get()));
         let mut objects = Vec::with_capacity(items.len());
         {
             let mut map = self.by_path.borrow_mut();
@@ -1214,6 +1245,7 @@ impl FilePane {
             self.store.splice(start, end - start, &[] as &[ThunderFileObject]);
             end = start;
         }
+        self.measure();
         let n = self.selection.n_items();
         if let (Some(pos), true) = (next, n > 0) {
             if self.selection.selection().is_empty() {
@@ -1240,6 +1272,7 @@ impl FilePane {
             }
         }
         self.add_items(new);
+        self.measure();
         if moved {
             self.sorter.changed(SorterChange::Different);
         }
@@ -1254,6 +1287,7 @@ impl FilePane {
             self,
             move || {
                 pane.contents_queued.set(false);
+                pane.path_sum.set_text(&pane.summary().0);
                 pane.emit(PaneEvent::Contents);
             }
         ));
@@ -1270,9 +1304,14 @@ impl FilePane {
             (_, true, ..) => ("folder-open-symbolic", "Loading…".into()),
             (_, _, true, _) => ("system-search-symbolic", "Nothing matches".into()),
             (_, _, _, Location::Trash) => ("user-trash-symbolic", "The trash is empty".into()),
-            _ => ("folder-open-symbolic", "This folder is empty".into()),
+            _ => ("folder-open-symbolic", EMPTY.into()),
         };
-        self.message_icon.set_icon_name(Some(icon));
+        if text == EMPTY && self.ctx.own_icons() {
+            self.ctx.set_empty_folder(&self.message_icon, 72);
+        } else {
+            self.message_icon.set_pixel_size(56);
+            self.message_icon.set_icon_name(Some(icon));
+        }
         self.message_label.set_text(&text);
         self.message.set_visible(empty);
     }
@@ -1312,7 +1351,8 @@ impl FilePane {
                 let folders: Vec<_> = self.by_path.borrow().values().filter(|o| o.with_entry(|e| e.is_dir)).cloned().collect();
                 folders.iter().for_each(ThunderFileObject::touch);
             }
-            AppEvent::CutFiles => {
+            AppEvent::NewDay => self.touch_shown(),
+            AppEvent::CutFiles | AppEvent::Icons => {
                 let all: Vec<_> = self.by_path.borrow().values().cloned().collect();
                 all.iter().for_each(ThunderFileObject::touch);
             }
@@ -1346,7 +1386,7 @@ impl FilePane {
                     self.show_location();
                 }
             }
-            AppEvent::Bookmarks | AppEvent::Actions | AppEvent::Jobs | AppEvent::Devices => {}
+            AppEvent::Bookmarks | AppEvent::Actions | AppEvent::Jobs | AppEvent::Devices | AppEvent::Shelf => {}
         }
     }
 }
@@ -1661,9 +1701,9 @@ impl FilePane {
         }
         for (i, location) in tabs.iter().enumerate() {
             let pill = GtkBox::new(Orientation::Horizontal, 2);
-            pill.add_css_class("thunder-tab-pill");
+            pill.add_css_class("thunder-tab");
             if i == self.active.get() {
-                pill.add_css_class("thunder-tab-pill-active");
+                pill.add_css_class("thunder-tab-active");
             }
             pill.set_tooltip_text(Some(&location.display()));
             let title = Label::builder()
@@ -1899,7 +1939,7 @@ impl FilePane {
 
     fn rebuild_factories(&self) {
         let hidden = self.show_hidden.get();
-        let make = |kind, px| factory(&self.ctx, kind, px, hidden);
+        let make = |kind, px| factory(&self.ctx, kind, px, hidden, &self.largest);
         if self.view.get() == ViewMode::Compact {
             self.grid_view.add_css_class("thunder-compact");
         } else {
@@ -2250,10 +2290,8 @@ impl FilePane {
         let bytes: u64 = selected.iter().filter(|e| !e.is_dir).map(|e| e.size_bytes).sum();
         let text = match selected.as_slice() {
             [] => String::new(),
-            [one] if one.is_dir => format!("“{}” selected", one.name),
-            [one] => format!("“{}” selected ({})", one.name, crate::fs::format_bytes(bytes)),
-            many if folders == many.len() => format!("{} selected", count_items(many.len())),
-            many => format!("{} selected ({})", count_items(many.len()), crate::fs::format_bytes(bytes)),
+            all if folders == all.len() => format!("{} selected", all.len()),
+            all => format!("{} selected, {}", all.len(), crate::fs::format_bytes(bytes)),
         };
         (shown, text)
     }

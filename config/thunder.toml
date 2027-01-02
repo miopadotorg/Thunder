@@ -31,13 +31,14 @@ remote_timeout_ms = 2500
 terminal_shell = ""           # empty: your login shell ($SHELL)
 terminal_font_size = 11
 
-# Appearance & Frosted Glass
-window_opacity = 0.86         # 0.45 (very translucent) .. 1.00 (solid)
-glass_theme = "tahoe"         # "tahoe" | "obsidian" | "midnight" | "aurora" | "rose" | "native"
+# Appearance
+theme = "storm"               # "storm" | "daylight" | "commander" | "system" (the desktop's colors)
+icons = "thunder"             # "thunder" (extension plates, folders that show if they are empty) | "system"
+window_opacity = 1.0          # 0.45 (very translucent) .. 1.00 (solid)
 accent_color = "default"      # "default" | "blue" | "cyan" | "purple" | "pink" | "orange" | "green" | "gold"
-corner_radius = 8             # 0 .. 14 px
+corner_radius = 2             # 0 .. 14 px
 font_size = 13                # 11 .. 16 px
-alternating_rows = true
+alternating_rows = false
 default_folder_color = "system" # "system" | "blue" | "purple" | "pink" | "red" | "orange" | "yellow" | "green" | "teal"
 compact_rows = false
 preview_visible = false

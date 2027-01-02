@@ -52,15 +52,15 @@ impl PathBar {
     pub fn new(ctx: &AppContext, location: Location, on_action: impl Fn(PathBarAction) + 'static) -> Self {
         let widget = GtkBox::new(Orientation::Horizontal, 4);
         widget.set_hexpand(true);
-        widget.add_css_class("thunder-pathbar-pill");
-
-        let crumbs = GtkBox::new(Orientation::Horizontal, 2);
+    
+        let crumbs = GtkBox::new(Orientation::Horizontal, 1);
         crumbs.set_valign(Align::Center);
         let scroll = ScrolledWindow::builder()
             .hexpand(true)
             .hscrollbar_policy(gtk4::PolicyType::External)
             .vscrollbar_policy(gtk4::PolicyType::Never)
             .child(&crumbs)
+            .tooltip_text(ctx.keys.tooltip("Click to type a path", "edit-path"))
             .build();
         let entry = Entry::builder()
             .hexpand(true)
@@ -73,12 +73,6 @@ impl PathBar {
         stack.add_named(&scroll, Some("crumbs"));
         stack.add_named(&entry, Some("edit"));
         widget.append(&stack);
-
-        let edit = Button::from_icon_name("document-edit-symbolic");
-        edit.set_tooltip_text(Some(&ctx.keys.tooltip("Type a path", "edit-path")));
-        edit.set_has_frame(false);
-        edit.set_focus_on_click(false);
-        widget.append(&edit);
 
         let bar = Self(Rc::new(Inner {
             ctx: ctx.clone(),
@@ -93,11 +87,6 @@ impl PathBar {
             on_action: Box::new(on_action),
         }));
 
-        edit.connect_clicked(glib::clone!(
-            #[weak]
-            bar,
-            move |_| if bar.is_editing() { bar.leave() } else { bar.edit(None) }
-        ));
         // A click beside the last breadcrumb starts editing, as in other file managers.
         let click = gtk4::GestureClick::new();
         click.connect_released(glib::clone!(
@@ -106,6 +95,11 @@ impl PathBar {
             move |_, _, _, _| bar.edit(None)
         ));
         bar.scroll.add_controller(click);
+        // The end of a long path stays in view.
+        bar.scroll.hadjustment().connect_changed(|a| {
+            let a = a.clone();
+            glib::idle_add_local_once(move || a.set_value(a.upper() - a.page_size()));
+        });
 
         bar.entry.connect_activate(glib::clone!(
             #[weak]
@@ -235,25 +229,26 @@ impl PathBar {
         let last = steps.len() - 1;
         for (i, (label, target)) in steps.into_iter().enumerate() {
             if i > 0 {
-                let sep = Label::new(Some("›"));
-                sep.add_css_class("dim-label");
+                let sep = Label::builder().label("/").valign(Align::Baseline).build();
+                sep.add_css_class("thunder-crumb-slash");
                 self.crumbs.append(&sep);
             }
-            let button = match label.as_str() {
-                "/" => Button::from_icon_name("drive-harddisk-symbolic"),
-                "~" => Button::from_icon_name("user-home-symbolic"),
-                _ if target == Location::Trash => Button::from_icon_name("user-trash-symbolic"),
-                _ => Button::new(),
-            };
-            if button.child().is_none() {
-                let l = Label::new(Some(&label));
+            let l = Label::new(Some(match label.as_str() {
+                "/" => "File System",
+                "~" => "Home",
+                name => name,
+            }));
+            // Short names are never cut: where there is no room, the start of the path is out of view.
+            let longest = if i == last { 40 } else { 24 };
+            if label.chars().count() > longest {
                 l.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
-                l.set_max_width_chars(28);
-                button.set_child(Some(&l));
+                l.set_width_chars(longest as i32);
+                l.set_max_width_chars(longest as i32);
             }
-            button.add_css_class("thunder-breadcrumb-btn");
+            let button = Button::builder().child(&l).valign(Align::Baseline).build();
+            button.add_css_class("thunder-crumb");
             if i == last {
-                button.add_css_class("thunder-breadcrumb-current");
+                button.add_css_class("thunder-crumb-here");
             }
             button.set_focus_on_click(false);
             button.set_tooltip_text(Some(&target.display()));
@@ -268,9 +263,6 @@ impl PathBar {
             ));
             self.crumbs.append(&button);
         }
-        // Keep the end of a long path in view.
-        let adj = self.scroll.hadjustment();
-        glib::idle_add_local_once(move || adj.set_value(adj.upper()));
     }
 }
 

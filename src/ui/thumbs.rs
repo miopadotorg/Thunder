@@ -7,6 +7,7 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 
+use crate::fs::FileKind;
 use crate::runtime::RuntimeHub;
 use crate::ui::context::AppContext;
 use crate::ui::file_object::{ChildCount, ThunderFileObject};
@@ -96,7 +97,7 @@ impl AppContext {
     }
 
     pub fn want_child_count(&self, cell: &super::cells::FileCell, obj: &ThunderFileObject, hidden: bool) {
-        if !self.cfg.folder_item_counts || obj.child_count() != ChildCount::Unknown || self.is_slow(&obj.entry().path) {
+        if !self.cfg.folder_item_counts || obj.entry().kind == FileKind::ArchiveEntry || obj.child_count() != ChildCount::Unknown || self.is_slow(&obj.entry().path) {
             return;
         }
         obj.set_child_count(ChildCount::Requested);

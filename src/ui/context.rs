@@ -5,20 +5,21 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use gtk4::{gio, CssProvider};
+use gtk4::{gdk, gio, glib, CssProvider};
 
 use crate::config::actions::CustomAction;
 use crate::config::folder_colors::FolderColorStore;
 use crate::config::{save_bookmarks, AppConfig, Bookmark, SessionState, XdgPaths};
 use crate::fs::util::display_name;
-use crate::fs::FileEntry;
+use crate::fs::{FileEntry, FileKind};
 use crate::runtime::RuntimeHub;
 use crate::ui::clipboard::FileClipboard;
 use crate::ui::devices::Devices;
+use crate::ui::icons::{self, Fill, Icons, Sign};
 use crate::ui::jobs::JobCenter;
 use crate::ui::keys::KeyMap;
 use crate::ui::thumbs::ThumbQueue;
-use crate::ui::{build_theme_css, FolderIconCache, ThemeOptions};
+use crate::ui::{build_theme_css, theme, ThemeOptions};
 
 /// Calls every handler until it says, by returning false, that its owner is gone.
 pub struct Signal<T: 'static>(RefCell<Vec<Handler<T>>>);
@@ -60,6 +61,11 @@ pub enum AppEvent {
     /// Items were moved on disk, as `(from, to)`.
     Renamed(Vec<(PathBuf, PathBuf)>),
     DirDirty(PathBuf),
+    /// Other pictures are to be used for files and folders.
+    Icons,
+    Shelf,
+    /// Midnight has passed, so "today" means another day.
+    NewDay,
 }
 
 /// Colors, fonts and density, applied to all windows at once.
@@ -103,12 +109,10 @@ impl Look {
         let terminal = format!(".thunder-terminal-view {{ font-size: {}pt; }}", self.terminal_font_pt);
         self.provider.load_from_string(&(build_theme_css(&theme) + &terminal));
         if let Some(settings) = gtk4::Settings::default() {
-            // All built-in themes are dark. Widgets they do not style have to match.
-            let dark = !theme.preset.eq_ignore_ascii_case("native");
-            if dark {
-                settings.set_gtk_application_prefer_dark_theme(true);
-            } else {
-                settings.reset_property("gtk-application-prefer-dark-theme");
+            // Widgets the theme does not style have to match.
+            match theme::palette(&theme.preset) {
+                Some(p) => settings.set_gtk_application_prefer_dark_theme(p.dark),
+                None => settings.reset_property("gtk-application-prefer-dark-theme"),
             }
         }
     }
@@ -124,7 +128,7 @@ pub struct Shared {
     pub bookmarks: RefCell<Vec<Bookmark>>,
     pub folder_colors: FolderColorStore,
     pub default_folder_color: RefCell<String>,
-    pub icon_cache: FolderIconCache,
+    pub icons: Icons,
     pub keys: KeyMap,
     pub clipboard: FileClipboard,
     pub jobs: JobCenter,
@@ -158,7 +162,7 @@ impl AppContext {
         });
         let theme = ThemeOptions {
             opacity: session.window_opacity,
-            preset: session.glass_theme.clone(),
+            preset: session.theme.clone(),
             accent: session.accent_color.clone(),
             corner_radius: session.corner_radius,
             font_size: session.font_size,
@@ -173,7 +177,7 @@ impl AppContext {
             bookmarks: RefCell::new(crate::config::load_bookmarks(&xdg)),
             folder_colors: FolderColorStore::load(xdg.folder_colors_file.clone()),
             default_folder_color: RefCell::new(session.default_folder_color.clone()),
-            icon_cache: FolderIconCache::new(),
+            icons: Icons::default(),
             keys,
             clipboard: FileClipboard::default(),
             jobs: JobCenter::default(),
@@ -229,11 +233,40 @@ impl AppContext {
 
     // -- Icons ----------------------------------------------------------------------------------
 
-    pub fn folder_texture(&self, path: &Path, px: u32) -> Option<gtk4::gdk::MemoryTexture> {
-        let swatch = self.folder_colors.effective_swatch(path, &self.default_folder_color.borrow())?;
-        // A few fixed sizes keep the cache small.
-        let size = [32, 48, 64, 128, 256, 512].into_iter().find(|s| *s >= px).unwrap_or(512);
-        Some(self.icon_cache.get_or_render(swatch, size))
+    /// Whether files get Thunder's own pictures instead of those of the icon theme.
+    pub fn own_icons(&self) -> bool {
+        !self.session.borrow().icons.eq_ignore_ascii_case("system")
+    }
+
+    pub fn set_own_icons(&self, own: bool) {
+        self.session.borrow_mut().icons = if own { "thunder" } else { "system" }.into();
+        self.events.emit(&AppEvent::Icons);
+    }
+
+    /// The picture of a folder on disk; nothing if the icon theme has to provide it.
+    fn folder_picture(&self, path: &Path, fill: Fill, px: u32) -> Option<gdk::MemoryTexture> {
+        let rgb = match self.folder_colors.effective_swatch(path, &self.default_folder_color.borrow()) {
+            Some(swatch) => swatch.rgb,
+            None if self.own_icons() => theme::folder_rgb(&self.look.theme.borrow().preset),
+            None => return None,
+        };
+        let sign = self.special_icons.get(path).and_then(|name| Sign::for_icon(name));
+        Some(self.icons.folder(rgb, fill, sign, px))
+    }
+
+    /// The picture of an item that is shown `size` large, in `px` real pixels; nothing if the icon theme has to provide it.
+    pub fn picture(&self, entry: &FileEntry, fill: Fill, size: i32, px: u32) -> Option<gdk::MemoryTexture> {
+        if entry.is_dir && entry.kind != FileKind::ArchiveEntry {
+            return self.folder_picture(&entry.path, fill, px);
+        }
+        if !self.own_icons() || !icons::can_draw(entry) {
+            return None;
+        }
+        Some(if entry.is_dir {
+            self.icons.folder(theme::folder_rgb(&self.look.theme.borrow().preset), fill, None, px)
+        } else {
+            self.icons.file(entry, size, px)
+        })
     }
 
     /// Icon for an entry that has no thumbnail and no folder color.
@@ -265,11 +298,26 @@ impl AppContext {
         icon
     }
 
-    /// Shows a folder's color, or else its themed icon.
-    pub fn set_folder_icon(&self, image: &gtk4::Image, path: &Path, px: u32) {
-        match self.folder_texture(path, px) {
+    /// Shows a folder in an image of `size` pixels.
+    pub fn set_folder_icon(&self, image: &gtk4::Image, path: &Path, size: i32) {
+        match self.folder_picture(path, Fill::Closed, real_px(size)) {
             Some(tex) => image.set_paintable(Some(&tex)),
             None => image.set_icon_name(Some(self.special_icons.get(path).copied().unwrap_or("folder"))),
+        }
+    }
+
+    /// Shows a folder with nothing in it, for the message that says so.
+    pub fn set_empty_folder(&self, image: &gtk4::Image, size: i32) {
+        let rgb = theme::folder_rgb(&self.look.theme.borrow().preset);
+        image.set_pixel_size(size);
+        image.set_paintable(Some(&self.icons.folder(rgb, Fill::Empty, None, real_px(size))));
+    }
+
+    /// Shows any item in an image of `size` pixels.
+    pub fn set_icon(&self, image: &gtk4::Image, entry: &FileEntry, size: i32) {
+        match self.picture(entry, Fill::Closed, size, real_px(size)) {
+            Some(tex) => image.set_paintable(Some(&tex)),
+            None => image.set_from_gicon(&self.icon_for(entry)),
         }
     }
 
@@ -280,11 +328,20 @@ impl AppContext {
 
     /// Changes the appearance of all windows and remembers it.
     pub fn change_look(&self, change: impl FnOnce(&mut ThemeOptions)) {
+        let before = theme::folder_rgb(&self.look.theme().preset);
         self.look.update(change);
         let t = self.look.theme();
+        let recolor = theme::folder_rgb(&t.preset) != before;
+        self.remember_look(t);
+        if recolor {
+            self.events.emit(&AppEvent::Icons);
+        }
+    }
+
+    fn remember_look(&self, t: ThemeOptions) {
         let mut s = self.session.borrow_mut();
         s.window_opacity = t.opacity;
-        s.glass_theme = t.preset;
+        s.theme = t.preset;
         s.accent_color = t.accent;
         s.corner_radius = t.corner_radius;
         s.font_size = t.font_size;
@@ -292,7 +349,7 @@ impl AppContext {
         s.alternating_rows = t.alternating_rows;
     }
 
-    /// The color of folders that have none of their own; "system" for the icon theme's folder.
+    /// The color of folders that have none of their own; "system" for that of the theme.
     pub fn set_default_folder_color(&self, id: &str) {
         self.default_folder_color.replace(id.to_string());
         self.session.borrow_mut().default_folder_color = id.to_string();
@@ -342,8 +399,60 @@ impl AppContext {
                 }
             });
         }
+        if self.session.borrow().shelf.iter().any(|p| moved(p).is_some()) {
+            self.edit_shelf(|list| {
+                for p in list {
+                    if let Some(new) = moved(p) {
+                        *p = new;
+                    }
+                }
+            });
+        }
         self.events.emit(&AppEvent::Renamed(pairs));
     }
+
+    // -- Shelf ----------------------------------------------------------------------------------
+
+    pub fn shelf(&self) -> Vec<PathBuf> {
+        self.session.borrow().shelf.clone()
+    }
+
+    pub fn edit_shelf(&self, change: impl FnOnce(&mut Vec<PathBuf>)) {
+        change(&mut self.session.borrow_mut().shelf);
+        self.events.emit(&AppEvent::Shelf);
+    }
+
+    /// Puts files on the shelf. Those that are there already stay where they are.
+    pub fn add_to_shelf(&self, files: Vec<PathBuf>) {
+        self.edit_shelf(|list| {
+            for f in files {
+                if !list.contains(&f) {
+                    list.push(f);
+                }
+            }
+        });
+    }
+
+    /// Tells everyone when a new day begins. Looks at the clock every few minutes, since a timer
+    /// set for midnight would be late after the computer has slept.
+    pub fn watch_midnight(&self) {
+        let today = || glib::DateTime::now_local().ok().map(|d| d.ymd());
+        let day = std::cell::Cell::new(today());
+        let ctx = self.clone();
+        glib::timeout_add_seconds_local(240, move || {
+            if day.replace(today()) != today() {
+                ctx.events.emit(&AppEvent::NewDay);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+}
+
+/// How many pixels a picture needs to be sharp on every screen that is connected.
+fn real_px(size: i32) -> u32 {
+    let monitors = gdk::Display::default().map(|d| d.monitors());
+    let scales = monitors.into_iter().flat_map(|m| m.iter::<gdk::Monitor>().flatten().collect::<Vec<_>>());
+    (size * scales.map(|m| m.scale_factor()).max().unwrap_or(1)).max(8) as u32
 }
 
 /// The user's standard folders and the icons themes have for them.

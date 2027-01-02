@@ -220,7 +220,7 @@ impl FolderTree {
         if let (Some(image), Some(label)) = (image, label) {
             match node.icon {
                 Some(name) => image.set_icon_name(Some(name)),
-                None => self.ctx.set_folder_icon(&image, &node.path, 32),
+                None => self.ctx.set_folder_icon(&image, &node.path, 16),
             }
             label.set_text(&node.name);
         }
@@ -356,7 +356,7 @@ impl FolderTree {
 
     pub fn app_event(self: &Rc<Self>, evt: &AppEvent) {
         match evt {
-            AppEvent::FolderColors => {
+            AppEvent::FolderColors | AppEvent::Icons => {
                 let cells: Vec<_> = self.cells.borrow().iter().filter_map(|c| c.upgrade()).collect();
                 cells.iter().for_each(|c| self.show(c));
             }

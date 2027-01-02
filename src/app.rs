@@ -289,6 +289,7 @@ pub fn run() -> glib::ExitCode {
         ctx.look.install();
         ctx.follow_jobs(app);
         ctx.follow_devices();
+        ctx.watch_midnight();
         let me = Rc::new(App { app: app.clone(), ctx });
         me.serve_requests();
         me.quit_on_signals();

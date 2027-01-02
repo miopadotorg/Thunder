@@ -14,6 +14,22 @@ pub const DEFAULT_CONFIG_TOML: &str = include_str!("../../config/thunder.toml");
 pub const DEFAULT_ACTIONS_TOML: &str = include_str!("../../config/actions.toml");
 
 /// How the trash is written in the path bar, in saved sessions and on the command line.
+/// The theme a new installation starts with.
+pub const DEFAULT_THEME: &str = "storm";
+pub const DEFAULT_RADIUS: u32 = 2;
+
+/// Themes of earlier versions. Their settings were made for frosted glass and dark blue, so the
+/// new themes start from their own.
+fn replace_old_theme(theme: &mut String, opacity: &mut f64, radius: &mut u32, zebra: &mut bool) {
+    match theme.to_ascii_lowercase().as_str() {
+        "native" => *theme = "system".into(),
+        "tahoe" | "obsidian" | "midnight" | "aurora" | "rose" => {
+            (*theme, *opacity, *radius, *zebra) = (DEFAULT_THEME.into(), 1.0, DEFAULT_RADIUS, false);
+        }
+        _ => {}
+    }
+}
+
 pub const TRASH_URI: &str = "trash:///";
 
 #[derive(Debug, Clone)]
@@ -106,7 +122,10 @@ pub struct AppConfig {
     pub terminal_font_size: u32,
 
     pub window_opacity: f64,
-    pub glass_theme: String,
+    #[serde(alias = "glass_theme")]
+    pub theme: String,
+    /// "thunder" for the program's own pictures of files, "system" for those of the icon theme.
+    pub icons: String,
     pub accent_color: String,
     pub corner_radius: u32,
     pub font_size: u32,
@@ -146,12 +165,13 @@ impl Default for AppConfig {
             remote_timeout_ms: 2500,
             terminal_shell: String::new(),
             terminal_font_size: 11,
-            window_opacity: 0.86,
-            glass_theme: "tahoe".into(),
+            window_opacity: 1.0,
+            theme: DEFAULT_THEME.into(),
+            icons: "thunder".into(),
             accent_color: "default".into(),
-            corner_radius: 8,
+            corner_radius: DEFAULT_RADIUS,
             font_size: 13,
-            alternating_rows: true,
+            alternating_rows: false,
             default_folder_color: "system".into(),
             compact_rows: false,
             preview_visible: false,
@@ -182,6 +202,7 @@ impl AppConfig {
             }
             Err(e) => (Self::default(), Some(format!("thunder.toml was ignored: {e}"))),
         };
+        replace_old_theme(&mut cfg.theme, &mut cfg.window_opacity, &mut cfg.corner_radius, &mut cfg.alternating_rows);
         cfg.icon_size_list = cfg.icon_size_list.clamp(16, 64);
         cfg.icon_size_grid = cfg.icon_size_grid.clamp(48, 256);
         cfg.terminal_font_size = cfg.terminal_font_size.clamp(6, 32);
@@ -286,7 +307,10 @@ pub struct SessionState {
     pub show_hidden: bool,
     pub vim_mode: bool,
     pub window_opacity: f64,
-    pub glass_theme: String,
+    #[serde(alias = "glass_theme")]
+    pub theme: String,
+    /// "thunder" for the program's own pictures of files, "system" for those of the icon theme.
+    pub icons: String,
     pub accent_color: String,
     pub corner_radius: u32,
     pub font_size: u32,
@@ -303,6 +327,8 @@ pub struct SessionState {
     pub icon_size_grid: i32,
     /// Columns of the list view the user turned off.
     pub hidden_columns: Vec<String>,
+    /// Files the user put aside to copy or move them later.
+    pub shelf: Vec<PathBuf>,
 }
 
 impl Default for SessionState {
@@ -321,12 +347,13 @@ impl Default for SessionState {
             sort_order: "asc".into(),
             show_hidden: false,
             vim_mode: false,
-            window_opacity: 0.86,
-            glass_theme: "tahoe".into(),
+            window_opacity: 1.0,
+            theme: DEFAULT_THEME.into(),
+            icons: "thunder".into(),
             accent_color: "default".into(),
-            corner_radius: 8,
+            corner_radius: DEFAULT_RADIUS,
             font_size: 13,
-            alternating_rows: true,
+            alternating_rows: false,
             default_folder_color: "system".into(),
             compact_rows: false,
             preview_visible: false,
@@ -337,6 +364,7 @@ impl Default for SessionState {
             icon_size_list: 0,
             icon_size_grid: 0,
             hidden_columns: vec!["permissions".into()],
+            shelf: Vec::new(),
         }
     }
 }
@@ -363,7 +391,9 @@ impl SessionState {
 
     /// Brings values from hand-edited or older files back into the range the window can use.
     pub fn sanitize(&mut self) {
-        self.window_opacity = if self.window_opacity.is_finite() { self.window_opacity.clamp(0.45, 1.0) } else { 0.86 };
+        replace_old_theme(&mut self.theme, &mut self.window_opacity, &mut self.corner_radius, &mut self.alternating_rows);
+        self.shelf.retain(|p| p.is_absolute());
+        self.window_opacity = if self.window_opacity.is_finite() { self.window_opacity.clamp(0.45, 1.0) } else { 1.0 };
         self.corner_radius = self.corner_radius.min(14);
         self.font_size = self.font_size.clamp(11, 16);
         self.sidebar_width = self.sidebar_width.clamp(160, 480);
@@ -394,7 +424,8 @@ impl SessionState {
         self.show_hidden = cfg.show_hidden;
         self.vim_mode = cfg.vim_mode;
         self.window_opacity = cfg.window_opacity.clamp(0.45, 1.0);
-        self.glass_theme = cfg.glass_theme.clone();
+        self.theme = cfg.theme.clone();
+        self.icons = cfg.icons.clone();
         self.accent_color = cfg.accent_color.clone();
         self.corner_radius = cfg.corner_radius.clamp(0, 14);
         self.font_size = cfg.font_size.clamp(11, 16);
@@ -497,6 +528,19 @@ mod tests {
         assert!(problem.is_some());
         assert_eq!(cfg.icon_size_list, 24);
         assert_eq!(std::fs::read_to_string(&paths.config_file).unwrap(), "icon_size_list = [");
+    }
+
+    #[test]
+    fn themes_of_earlier_versions_are_replaced() {
+        let old = |theme: &str| {
+            let raw = format!(r#"{{"glass_theme":"{theme}","window_opacity":0.7,"corner_radius":9,"alternating_rows":true}}"#);
+            let mut s: SessionState = serde_json::from_str(&raw).unwrap();
+            s.sanitize();
+            (s.theme, s.window_opacity, s.corner_radius, s.alternating_rows)
+        };
+        assert_eq!(old("tahoe"), ("storm".into(), 1.0, DEFAULT_RADIUS, false));
+        assert_eq!(old("native"), ("system".into(), 0.7, 9, true));
+        assert_eq!(old("daylight"), ("daylight".into(), 0.7, 9, true));
     }
 
     #[test]

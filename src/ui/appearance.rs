@@ -1,4 +1,4 @@
-// src/ui/appearance.rs — The popover for transparency, themes, colors and density
+// src/ui/appearance.rs — The popover for themes, colors, icons and density
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -6,17 +6,8 @@ use gtk4::{Box as GtkBox, Button, DropDown, Label, Orientation, Popover, Scale, 
 
 use crate::config::folder_colors::FOLDER_SWATCHES;
 use crate::ui::context::AppContext;
-use crate::ui::{make_swatch_button, ACCENT_SWATCHES};
-
-/// Built-in themes as `(id, label)`.
-pub const THEMES: &[(&str, &str)] = &[
-    ("tahoe", "Tahoe Glass"),
-    ("obsidian", "Obsidian"),
-    ("midnight", "Midnight"),
-    ("aurora", "Aurora"),
-    ("rose", "Rose Quartz"),
-    ("native", "Native (system theme)"),
-];
+use crate::ui::make_swatch_button;
+use crate::ui::theme::{folder_rgb, themes, ACCENTS};
 
 fn section(root: &GtkBox, text: &str) {
     root.append(&Label::builder().label(text).xalign(0.0).css_classes(["thunder-popover-section"]).build());
@@ -50,18 +41,18 @@ fn swatches(root: &GtkBox, ctx: &AppContext, list: Vec<(&'static str, &'static s
     let on_pick = Rc::new(on_pick);
     let buttons: Rc<Vec<(&'static str, [u8; 3], Button)>> = Rc::new(
         list.into_iter()
-            .map(|(id, label, rgb)| (id, rgb, make_swatch_button(id, label, rgb, id.eq_ignore_ascii_case(active), &ctx.icon_cache)))
+            .map(|(id, label, rgb)| (id, rgb, make_swatch_button(label, rgb, id.eq_ignore_ascii_case(active), &ctx.icons)))
             .collect(),
     );
     for (i, (id, _, b)) in buttons.iter().enumerate() {
         let (id, ctx, on_pick) = (*id, ctx.clone(), on_pick.clone());
         // Weak, as each button would otherwise keep the whole row alive.
-        let all: Vec<_> = buttons.iter().map(|(id, rgb, b)| (*id, *rgb, b.downgrade())).collect();
+        let all: Vec<_> = buttons.iter().map(|(_, rgb, b)| (*rgb, b.downgrade())).collect();
         b.connect_clicked(move |_| {
             on_pick(id);
-            for (j, (id, rgb, b)) in all.iter().enumerate() {
+            for (j, (rgb, b)) in all.iter().enumerate() {
                 if let Some(image) = b.upgrade().and_then(|b| b.child()).and_downcast::<gtk4::Image>() {
-                    image.set_paintable(Some(&ctx.icon_cache.get_or_render_dot(id, *rgb, 22, i == j)));
+                    image.set_paintable(Some(&ctx.icons.dot(*rgb, i == j, 36)));
                 }
             }
         });
@@ -80,33 +71,38 @@ pub fn popover(ctx: &AppContext) -> Popover {
     root.set_margin_bottom(4);
     root.set_width_request(320);
 
-    section(&root, "THEME");
-    let names: Vec<&str> = THEMES.iter().map(|t| t.1).collect();
-    let themes = DropDown::from_strings(&names);
-    let current = THEMES.iter().position(|t| t.0.eq_ignore_ascii_case(&theme.preset)).unwrap_or(0);
-    themes.set_selected(current as u32);
+    section(&root, "Theme");
+    let (ids, names): (Vec<&str>, Vec<&str>) = themes().unzip();
+    let list = DropDown::from_strings(&names);
+    let current = ids.iter().position(|id| id.eq_ignore_ascii_case(&theme.preset)).unwrap_or(0);
+    list.set_selected(current as u32);
     let c = ctx.clone();
-    themes.connect_selected_notify(move |d| {
-        if let Some((id, _)) = THEMES.get(d.selected() as usize) {
+    list.connect_selected_notify(move |d| {
+        if let Some(id) = ids.get(d.selected() as usize) {
             c.change_look(|t| t.preset = id.to_string());
         }
     });
-    root.append(&themes);
+    root.append(&list);
 
-    section(&root, "ACCENT COLOR");
+    section(&root, "Selection");
     let c = ctx.clone();
-    let accents = ACCENT_SWATCHES.iter().map(|(id, label, _, rgb)| (*id, *label, *rgb)).collect();
+    let accents = ACCENTS.iter().map(|(id, label, rgb)| (*id, *label, *rgb)).collect();
     swatches(&root, ctx, accents, &theme.accent, move |id| c.change_look(|t| t.accent = id.to_string()));
 
-    section(&root, "FOLDER COLOR");
+    section(&root, "Folders");
     let c = ctx.clone();
-    let folders = std::iter::once(("system", "Icon theme", [100, 116, 139]))
-        .chain(FOLDER_SWATCHES.iter().map(|s| (s.id, s.label, s.tab_rgb)))
+    let folders = std::iter::once(("system", "From the theme", folder_rgb(&theme.preset)))
+        .chain(FOLDER_SWATCHES.iter().map(|s| (s.id, s.label, s.rgb)))
         .collect();
     let folder = ctx.default_folder_color.borrow().clone();
     swatches(&root, ctx, folders, &folder, move |id| c.set_default_folder_color(id));
 
-    section(&root, "SHAPE AND SIZE");
+    let own = switch(&root, "Thunder's own icons");
+    own.set_active(ctx.own_icons());
+    let c = ctx.clone();
+    own.connect_active_notify(move |s| c.set_own_icons(s.is_active()));
+
+    section(&root, "Shape and size");
     let c = ctx.clone();
     slider(&root, "Opacity %", (45.0, 100.0, 1.0), (theme.opacity * 100.0).round(), move |v| {
         c.change_look(|t| t.opacity = v / 100.0);

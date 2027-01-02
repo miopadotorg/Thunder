@@ -97,13 +97,12 @@ pub struct Sidebar {
 impl Sidebar {
     pub fn new(ctx: &AppContext, mode: &str, show_hidden: bool, on_action: impl Fn(SidebarAction) + 'static) -> Rc<Self> {
         let on_action: Rc<dyn Fn(SidebarAction)> = Rc::new(on_action);
-        let root = GtkBox::new(Orientation::Vertical, 4);
+        let root = GtkBox::new(Orientation::Vertical, 0);
         root.add_css_class("thunder-sidebar");
         root.set_width_request(170);
 
         let modes = GtkBox::new(Orientation::Horizontal, 0);
-        modes.add_css_class("linked");
-        modes.set_margin_bottom(4);
+        modes.add_css_class("thunder-switch");
         let toggle = |label: &str| {
             let b = ToggleButton::with_label(label);
             b.set_hexpand(true);
@@ -115,27 +114,26 @@ impl Sidebar {
         tree_toggle.set_group(Some(&places_toggle));
         root.append(&modes);
 
-        let column = || GtkBox::new(Orientation::Vertical, 1);
+        let column = || GtkBox::new(Orientation::Vertical, 0);
         let (places, devices, network, bookmarks) = (column(), column(), column(), column());
         let all = column();
         let bookmarks_section = column();
-        bookmarks_section.append(&section_label("BOOKMARKS"));
+        bookmarks_section.append(&section_label("Bookmarks"));
         bookmarks_section.append(&bookmarks);
-        all.append(&section_label("PLACES"));
         all.append(&places);
         all.append(&bookmarks_section);
-        all.append(&section_label("DEVICES"));
+        all.append(&section_label("Devices"));
         all.append(&devices);
-        all.append(&section_label("NETWORK"));
+        all.append(&section_label("Network"));
         all.append(&network);
         let places_scroll =
             ScrolledWindow::builder().vexpand(true).hscrollbar_policy(gtk4::PolicyType::Never).child(&all).build();
 
         let disk_box = GtkBox::new(Orientation::Vertical, 4);
         disk_box.add_css_class("thunder-disk-box");
-        let disk_label = Label::builder().xalign(0.0).css_classes(["dim-label"]).build();
+        let disk_label = Label::builder().xalign(0.0).build();
         let disk_bar = ProgressBar::new();
-        disk_bar.add_css_class("thunder-disk-bar");
+        disk_bar.add_css_class("thunder-bar");
         disk_box.append(&disk_label);
         disk_box.append(&disk_bar);
 
@@ -233,7 +231,13 @@ impl Sidebar {
         self.disk_box.set_visible(usage.is_some());
         if let Some(du) = usage {
             let used = du.total_bytes.saturating_sub(du.free_bytes);
-            self.disk_bar.set_fraction((used as f64 / du.total_bytes.max(1) as f64).clamp(0.0, 1.0));
+            let full = (used as f64 / du.total_bytes.max(1) as f64).clamp(0.0, 1.0);
+            self.disk_bar.set_fraction(full);
+            if full > 0.9 {
+                self.disk_bar.add_css_class("thunder-full");
+            } else {
+                self.disk_bar.remove_css_class("thunder-full");
+            }
             let text = format!("{} free of {}", format_bytes(du.available_bytes), format_bytes(du.total_bytes));
             self.disk_label.set_text(&text);
         }
@@ -243,7 +247,7 @@ impl Sidebar {
         match evt {
             AppEvent::Bookmarks => self.fill_bookmarks(),
             AppEvent::Devices => self.fill_devices(),
-            AppEvent::FolderColors => {
+            AppEvent::FolderColors | AppEvent::Icons => {
                 self.fill_places();
                 self.fill_bookmarks();
             }
@@ -297,25 +301,32 @@ impl Sidebar {
     }
 
     fn folder_image(&self, path: &Path) -> Image {
-        let image = Image::builder().pixel_size(16).build();
-        self.ctx.set_folder_icon(&image, path, 32);
+        let image = Image::builder().pixel_size(18).build();
+        self.ctx.set_folder_icon(&image, path, 18);
+        image
+    }
+
+    /// A standard folder. Icon themes have small pictures of their own for these.
+    fn place_image(&self, path: &Path, icon: &str) -> Image {
+        if self.ctx.own_icons() {
+            return self.folder_image(path);
+        }
+        let image = Image::from_icon_name(&format!("{icon}-symbolic"));
+        image.set_pixel_size(18);
         image
     }
 
     fn fill_places(self: &Rc<Self>) {
         clear(&self.places);
         if let Some(home) = dirs::home_dir() {
-            self.places.append(&self.row("Home", Image::from_icon_name("user-home-symbolic"), Location::Dir(home), None));
+            self.places.append(&self.row("Home", self.place_image(&home, "user-home"), Location::Dir(home), None));
         }
         for (label, icon, path) in special_folders() {
             // These two are rarely wanted here; they can be bookmarked.
             if matches!(label, "Templates" | "Public") || !path.is_dir() {
                 continue;
             }
-            let image = match self.ctx.folder_texture(&path, 32) {
-                Some(_) => self.folder_image(&path),
-                None => Image::from_icon_name(&format!("{icon}-symbolic")),
-            };
+            let image = self.place_image(&path, icon);
             self.places.append(&self.row(label, image, Location::Dir(path), None));
         }
         self.places.append(&self.row("Trash", Image::from_icon_name("user-trash-symbolic"), Location::Trash, None));
@@ -377,6 +388,7 @@ impl Sidebar {
         row.append(&place);
         if m.is_ejectable {
             let eject = Button::builder().icon_name("media-eject-symbolic").has_frame(false).tooltip_text("Unmount").build();
+            eject.add_css_class("thunder-eject");
             let (ctx, path) = (self.ctx.clone(), m.mount_point.clone());
             eject.connect_clicked(move |b| {
                 b.set_sensitive(false);
@@ -396,8 +408,8 @@ impl Sidebar {
             self.bookmarks.append(&row);
         }
         if list.is_empty() {
-            let empty = Label::builder().label("Drop folders here").xalign(0.0).margin_start(8).wrap(true).build();
-            empty.add_css_class("dim-label");
+            let empty = Label::builder().label("Drop folders here").xalign(0.0).wrap(true).build();
+            empty.add_css_class("thunder-sidebar-note");
             self.bookmarks.append(&empty);
         }
         drop(list);
@@ -537,6 +549,8 @@ fn section_label(text: &str) -> Label {
 
 fn plain_row(label: &str, icon: &Image) -> Button {
     let content = GtkBox::new(Orientation::Horizontal, 8);
+    // All names begin at the same place.
+    icon.set_width_request(18);
     content.append(icon);
     content.append(&Label::builder().label(label).xalign(0.0).ellipsize(gtk4::pango::EllipsizeMode::End).build());
     let b = Button::builder().child(&content).has_frame(false).focus_on_click(false).build();
