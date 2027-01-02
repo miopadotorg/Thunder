@@ -166,6 +166,29 @@ pub fn format_timestamp(epoch_secs: i64) -> String {
     }
 }
 
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// A time as people say it: "Today 14:05", "Yesterday 09:30", "3 Mar 18:12", and "3 Mar 2019"
+/// for what is older than half a year.
+pub fn format_recent(epoch_secs: i64, now: i64) -> String {
+    let (Some(tm), Some(today), Some(yesterday)) = (local_tm(epoch_secs), local_tm(now), local_tm(now - 86_400)) else {
+        return "—".into();
+    };
+    let same_day = |o: &libc::tm| (o.tm_year, o.tm_yday) == (tm.tm_year, tm.tm_yday);
+    let time = format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+    // A space as wide as a digit keeps the days of one and two digits below each other.
+    let day = format!("{:\u{2007}>2} {}", tm.tm_mday, MONTHS[tm.tm_mon.clamp(0, 11) as usize]);
+    if same_day(&today) {
+        format!("Today {time}")
+    } else if same_day(&yesterday) {
+        format!("Yesterday {time}")
+    } else if (0..183 * 86_400).contains(&(now - epoch_secs)) {
+        format!("{day} {time}")
+    } else {
+        format!("{day} {}", tm.tm_year as i64 + 1900)
+    }
+}
+
 /// Formats permission bits like `ls`: `rwxr-xr-x`, with `s` and `t` for the special bits.
 pub fn format_mode(mode: u32) -> String {
     let mut out = String::with_capacity(9);
@@ -267,6 +290,21 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 mod tests {
     use super::*;
     use std::cmp::Ordering;
+
+    #[test]
+    fn times_are_told_as_people_do() {
+        let mut tm = local_tm(1_790_000_000).unwrap();
+        (tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst) = (12, 0, 0, -1);
+        let noon = unsafe { libc::mktime(&mut tm) };
+        let hour = 3600;
+        assert_eq!(format_recent(noon - 2 * hour, noon), "Today 10:00");
+        assert_eq!(format_recent(noon - 13 * hour, noon), "Yesterday 23:00");
+        let earlier = format_recent(noon - 72 * hour, noon);
+        assert!(earlier.ends_with(":00") && earlier.contains(MONTHS[local_tm(noon - 72 * hour).unwrap().tm_mon as usize]), "{earlier}");
+        assert!(format_recent(noon - 400 * 24 * hour, noon).ends_with("2025"));
+        assert!(format_recent(noon + 3 * 24 * hour, noon).ends_with("2026"), "a time to come is given with its year");
+        assert_eq!(format_recent(UNKNOWN_TIME, noon), "—");
+    }
 
     #[test]
     fn natural_order_is_consistent() {

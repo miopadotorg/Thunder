@@ -1,19 +1,29 @@
 # Thunder
 
-An ultra-fast, native Linux **GTK4** file manager written in **Rust** — a modern, frosted-glass spiritual successor to Xfce's Thunar with zero Electron, WebView, or libadwaita bloat.
+A file manager for Linux that looks like itself. Written in Rust on GTK4, without Electron, a web view or libadwaita.
+
+![The list view: files carry their extension, folders show how full they are, and bars show which files are large](assets/screenshots/storm.png)
+
+## What is different
+
+- **Files wear their extension.** PDF is red, spreadsheets are green, code is blue, and the letters are on the icon, so a long list can be read at a glance. Pictures and videos show thumbnails.
+- **Folders show what is in them.** An empty folder is an outline, one with a few things in it has a sheet sticking out, a full one has a stack.
+- **Sizes are bars.** The size column draws each file against the largest one in the folder. What fills the disk is the long bar.
+- **A shelf.** Put files aside from as many folders as you like (`Ctrl+B`, or drag them to the bottom of the window), go where they belong, and press *Copy Here* or *Move Here*. It stays as it is when you close the program.
+- **The bottom bar tells you what you can do.** It lists the commands for what is selected together with their keys, like the two-pane file managers of old. You learn the keys by using it.
+- **Words instead of a row of icons** in the title bar, and the name of the folder in large letters above its files.
+- **Three themes of its own:** *Storm* (dark grey-green and yellow), *Daylight* (light) and *Commander* (two blue panels, for those who remember). *Desktop colors* takes those of your GTK theme, and your icon theme can be used too.
+
+| Commander, with two panes | Daylight |
+| :--- | :--- |
+| ![Two panes in the blue theme](assets/screenshots/commander.png) | ![The icon view in the light theme](assets/screenshots/daylight.png) |
 
 ## Features
 
-- **Zero Blocking I/O:** Dedicated Tokio worker pools stream directories in 256-entry batches, run `statvfs`, parse `/proc/self/mountinfo`, sniff MIME magic bytes, and handle remote mounts with timeouts — the UI thread only renders and handles input.
-- **Virtualized List & Grid Views:** `GtkColumnView` and `GtkGridView` share a single `GListModel` pipeline (`ListStore -> FilterListModel -> SortListModel -> MultiSelection`) for smooth browsing of 100,000+ files.
-- **Adaptive Single-Root Tree & Sidebar:** Shows **only** your `Home` subtree when inside `~`, and automatically switches to `Filesystem (/)` when outside — with Places, Devices/Mounts, Network, Bookmarks, and a live Disk Usage meter.
-- **Glass & Aesthetics Studio:**
-  - Live **Transparency / Opacity slider** (`45%` – `100%`)
-  - **6 Glass Themes:** Tahoe Glass, Obsidian, Midnight, Aurora, Rose Quartz, and Native
-  - **Accent Color swatches**, **Corner Radius** (`0–14px`), **Font Size** (`11–16px`), **Alternating Rows**, and **Compact Rows**
-  - **Per-Folder & Default Folder Coloring** rendered with pure-Rust glossy anti-aliased SDF icons across List View, Grid View, Sidebar Tree, Bookmarks, and Inspector (right-click any folder to tag it)
-- **Quick-Look Preview Inspector (`Space`):** Off-thread image previews (with dimensions & EXIF), text/code snippets, archive listings, folder counts, and quick actions.
-- **Dual-Pane (`F3`) & Tabs (`Ctrl+T`):** Middle-click to close tabs, drag to reorder, session persistence across restarts.
+- **Never waits for the disk:** folders are read in the background, and slow network drives have a time limit. Lists with 100,000 files scroll smoothly.
+- **List, icon and compact view**, a sidebar with places, devices, servers and bookmarks or a folder tree, and colors for single folders (right-click one).
+- **Preview (`Space`):** pictures with their size and camera, the start of texts and code, and what is in an archive or folder.
+- **Two panes (`F3`) and tabs (`Ctrl+T`):** drag tabs to reorder them, close them with the middle button; they come back at the next start.
 - **Drag & Drop:** Move, copy or link between panes, tabs, the sidebar and other programs; drop a folder on the sidebar to bookmark it.
 - **Undo & Redo (`Ctrl+Z` / `Ctrl+Shift+Z`)** for file operations.
 - **Removable Drives & Network:** Mount, unmount and eject from the sidebar, and connect to `sftp://`, `smb://`, `nfs://`, `ftp://` and `davs://` servers through GVfs.
@@ -135,6 +145,7 @@ rm -rf ~/.config/thunder-fm ~/.local/state/thunder-fm
 | `F4` / `F9` / `Space` | Terminal / Sidebar / Preview Panel |
 | `Ctrl+C` / `X` / `V` | Copy / Cut / Paste |
 | `Ctrl+Shift+V` / `Ctrl+Shift+D` | Paste as Links / Duplicate |
+| `Ctrl+B` / `Ctrl+Shift+B` | Put on the Shelf / Copy the Shelf Here |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
 | `F2` / `Ctrl+R` | Rename (bulk for several items) / Bulk Renamer |
 | `Ctrl+Shift+N` | New Folder |
@@ -147,7 +158,7 @@ rm -rf ~/.config/thunder-fm ~/.local/state/thunder-fm
 
 Press `Ctrl+L` (or `:` with Vim keys) and type a colon followed by a command:
 
-`:cd <folder>`, `:mkdir <name>`, `:touch <name>`, `:sort <name|size|modified|kind|…> [asc|desc]`, `:opacity 45–100`, `:theme <id>`, `:accent <id>`, `:radius 0–14`, `:font 11–16`, `:folder-color <id>`, `:sync-term`, and the name of any command from `F1`, such as `:split` or `:empty-trash`.
+`:cd <folder>`, `:mkdir <name>`, `:touch <name>`, `:sort <name|size|modified|kind|…> [asc|desc]`, `:opacity 45–100`, `:theme storm|daylight|commander|system`, `:icons thunder|system`, `:accent <id>`, `:radius 0–14`, `:font 11–16`, `:folder-color <id>`, `:sync-term`, and the name of any command from `F1`, such as `:split` or `:empty-trash`.
 
 ## Custom Actions
 
@@ -170,7 +181,7 @@ shortcut = "Ctrl+Alt+C"
 - `~/.config/thunder-fm/actions.toml` — Custom Actions
 - `~/.config/thunder-fm/folder_colors.json` — Per-folder color tags
 - `~/.config/thunder-fm/bookmarks.json` — Saved bookmarks
-- `~/.local/state/thunder-fm/session.json` — Tabs, pane split, view, appearance, and window size
+- `~/.local/state/thunder-fm/session.json` — Tabs, pane split, view, appearance, shelf and window size
 
 ## License
 

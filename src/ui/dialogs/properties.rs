@@ -79,10 +79,8 @@ pub fn open_properties_dialog(ctx: &AppContext, parent: Option<&Window>, entries
 
     let head = GtkBox::new(Orientation::Horizontal, 14);
     let icon = Image::builder().pixel_size(64).build();
-    if one && first.is_dir && on_disk {
-        ctx.set_folder_icon(&icon, &first.path, 128);
-    } else if one {
-        icon.set_from_gicon(&ctx.icon_for(&first));
+    if one {
+        ctx.set_icon(&icon, &first, 64);
     } else {
         icon.set_icon_name(Some("edit-copy"));
     }

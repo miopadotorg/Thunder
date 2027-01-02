@@ -7,13 +7,13 @@ use gtk4::prelude::*;
 use gtk4::{glib, Align, Box as GtkBox, Button, CheckButton, Grid, Image, Label, Orientation, ProgressBar};
 
 use super::{button_row, dialog_window, label_bold, label_dim, label_left, Style};
-use crate::fs::mime::{guess_mime, icon_name_for};
+use crate::fs::scanner::build_entry;
 use crate::fs::ops::{
     ConflictAction, ConflictDecision, ConflictRequest, ErrorAction, ErrorDecision, ErrorRequest, ItemInfo, JobProgress,
     JobStatus,
 };
 use crate::fs::util::display_name;
-use crate::fs::{format_bytes, format_timestamp, FileKind};
+use crate::fs::{format_bytes, format_timestamp};
 use crate::ui::context::AppContext;
 use crate::ui::thumbs::texture_from_rgba;
 
@@ -23,10 +23,9 @@ const PICTURE: i32 = 72;
 fn attach_side(ctx: &AppContext, grid: &Grid, row: i32, title: &str, path: &Path, info: ItemInfo, other: ItemInfo) {
     let image = Image::builder().pixel_size(PICTURE).valign(Align::Center).build();
     if info.is_dir {
-        ctx.set_folder_icon(&image, path, PICTURE as u32);
+        ctx.set_folder_icon(&image, path, PICTURE);
     } else {
-        let mime = guess_mime(&display_name(path), FileKind::Regular, false);
-        image.set_icon_name(Some(&icon_name_for(&mime, FileKind::Regular, false, false)));
+        ctx.set_icon(&image, &build_entry(path.to_path_buf(), None, false, &mut 0), PICTURE);
         let (thumbs, source) = (ctx.runtime.thumbs.clone(), path.to_path_buf());
         let task = ctx.runtime.spawn(async move { thumbs.request_sized(source, 128).await });
         glib::spawn_future_local(glib::clone!(

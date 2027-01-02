@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gtk4::prelude::*;
 use gtk4::{
-    glib, Align, Box as GtkBox, Button, ContentFit, Image, Label, Orientation, Picture, PolicyType, ScrolledWindow,
+    glib, Align, Box as GtkBox, ContentFit, Image, Label, Orientation, Picture, PolicyType, ScrolledWindow,
     TextView, Widget, WrapMode,
 };
 
@@ -22,6 +22,7 @@ use crate::ui::location::Location;
 use crate::ui::thumbs::texture_from_rgba;
 
 const TEXT_BYTES: usize = 8 * 1024;
+const ICON: i32 = 96;
 const ARCHIVE_NAMES: usize = 40;
 
 #[derive(Clone)]
@@ -34,7 +35,6 @@ struct Inner {
     subtitle: Label,
     preview: GtkBox,
     rows: GtkBox,
-    buttons: GtkBox,
     wait: Cell<Option<glib::SourceId>>,
     /// Counts what was shown, so that late results for something else are dropped.
     turn: Arc<AtomicU64>,
@@ -46,7 +46,7 @@ impl Inspector {
         widget.add_css_class("thunder-inspector");
         widget.set_width_request(275);
         widget.set_hexpand(false);
-        let head = Label::builder().label("PREVIEW").xalign(0.0).css_classes(["thunder-section-label"]).build();
+        let head = Label::builder().label("Preview").xalign(0.0).css_classes(["thunder-section-label"]).build();
         widget.append(&head);
 
         let label = |class: &str| {
@@ -59,15 +59,12 @@ impl Inspector {
         let preview = GtkBox::new(Orientation::Vertical, 6);
         preview.add_css_class("thunder-inspector-preview");
         let rows = GtkBox::new(Orientation::Vertical, 4);
-        let buttons = GtkBox::new(Orientation::Horizontal, 6);
-        buttons.set_homogeneous(true);
 
         let inner = GtkBox::new(Orientation::Vertical, 10);
         inner.append(&preview);
         inner.append(&title);
         inner.append(&subtitle);
         inner.append(&rows);
-        inner.append(&buttons);
         let scroll = ScrolledWindow::builder().vexpand(true).hscrollbar_policy(PolicyType::Never).child(&inner).build();
         widget.append(&scroll);
         Self(Rc::new(Inner {
@@ -77,7 +74,6 @@ impl Inspector {
             subtitle,
             preview,
             rows,
-            buttons,
             wait: Cell::new(None),
             turn: Arc::default(),
         }))
@@ -124,12 +120,10 @@ impl Inner {
     }
 
     fn start(&self, title: &str, subtitle: &str, icon: &Image) {
-        for b in [&self.rows, &self.buttons] {
-            clear(b);
-        }
+        clear(&self.rows);
         self.title.set_text(title);
         self.subtitle.set_text(subtitle);
-        icon.set_pixel_size(80);
+        icon.set_pixel_size(ICON);
         icon.set_halign(Align::Center);
         self.set_preview(icon);
     }
@@ -150,22 +144,15 @@ impl Inner {
         self.rows.append(&row);
     }
 
-    fn button(&self, label: &str, icon: &str, action: &str) {
-        let b = Button::builder().icon_name(icon).tooltip_text(label).action_name(action).build();
-        b.set_focus_on_click(false);
-        self.buttons.append(&b);
-    }
-
     async fn show_location(&self, location: Location, items: u32, turn: u64) {
         let icon = Image::new();
         match &location {
             Location::Trash => icon.set_icon_name(Some("user-trash-symbolic")),
             Location::Archive { .. } => icon.set_icon_name(Some("package-x-generic-symbolic")),
-            Location::Dir(p) => self.ctx.set_folder_icon(&icon, p, 160),
+            Location::Dir(p) => self.ctx.set_folder_icon(&icon, p, ICON),
         }
         self.start(&location.title(), &location.display(), &icon);
         self.row("Items", &items.to_string());
-        self.button("Copy Path", "edit-copy-symbolic", "win.copy-path");
         let Location::Dir(dir) = location else { return };
         if let Ok(Ok(du)) = self.ctx.runtime.spawn(query_disk_usage(dir)).await {
             if self.current(turn) {
@@ -191,19 +178,12 @@ impl Inner {
             self.row(if dirs > 0 { "Files Only" } else { "Total Size" }, &format_bytes(total));
         }
         if entries.iter().all(|e| e.kind != FileKind::ArchiveEntry) {
-            self.button("Rename All", "document-edit-symbolic", "win.rename");
-            self.button("Copy Paths", "edit-copy-symbolic", "win.copy-path");
-            self.button("Move to Trash", "user-trash-symbolic", "win.trash");
         }
     }
 
     async fn show_entry(&self, e: &FileEntry, turn: u64) {
         let icon = Image::new();
-        if e.is_dir && e.kind != FileKind::ArchiveEntry {
-            self.ctx.set_folder_icon(&icon, &e.path, 160);
-        } else {
-            icon.set_from_gicon(&self.ctx.icon_for(e));
-        }
+        self.ctx.set_icon(&icon, e, ICON);
         self.start(&e.name, &e.display_type(), &icon);
         if !e.is_dir {
             self.row("Size", &format_bytes(e.size_bytes));
@@ -214,7 +194,6 @@ impl Inner {
         if let Some(target) = &e.symlink_target {
             self.row("Link To", target);
         }
-        self.button("Open", "document-open-symbolic", "win.open");
         if e.kind == FileKind::ArchiveEntry {
             return;
         }
@@ -222,9 +201,6 @@ impl Inner {
         if let Some(color) = self.ctx.folder_colors.explicit_swatch(&e.path).filter(|_| e.is_dir) {
             self.row("Color", color.label);
         }
-        self.button("Rename", "document-edit-symbolic", "win.rename");
-        self.button("Copy Path", "edit-copy-symbolic", "win.copy-path");
-        self.button("Move to Trash", "user-trash-symbolic", "win.trash");
         let readable = matches!(e.kind, FileKind::Regular | FileKind::Symlink | FileKind::Directory);
         if !readable || self.ctx.runtime.mounts.is_remote_path(&e.path) {
             return;

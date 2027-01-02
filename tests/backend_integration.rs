@@ -617,8 +617,8 @@ fn test_app_config_default_and_toml_no_recursion() {
     };
     let loaded = AppConfig::load_or_default(&paths);
     assert_eq!(loaded.remote_timeout_ms, 2500);
-    assert!((loaded.window_opacity - 0.86).abs() < 0.001);
-    assert_eq!(loaded.glass_theme, "tahoe");
+    assert_eq!(loaded.window_opacity, 1.0);
+    assert_eq!((loaded.theme.as_str(), loaded.icons.as_str()), ("storm", "thunder"));
     assert!(paths.config_file.exists());
 }
 
@@ -626,57 +626,32 @@ fn test_app_config_default_and_toml_no_recursion() {
 fn test_build_theme_css_presets_and_opacity() {
     use thunder_fm::ui::{build_theme_css, ThemeOptions};
 
-    let tahoe = build_theme_css(&ThemeOptions {
-        opacity: 0.75,
-        preset: "tahoe".into(),
-        ..Default::default()
-    });
-    assert!(tahoe.contains("rgba(24, 26, 35, 0.750)"));
-    assert!(tahoe.contains("background-color: transparent;"));
-    assert!(tahoe.contains("nth-child(even)"));
-
-    let obsidian = build_theme_css(&ThemeOptions {
+    let daylight = build_theme_css(&ThemeOptions {
         opacity: 0.10, // clamps to 0.450
-        preset: "obsidian".into(),
+        preset: "daylight".into(),
         accent: "purple".into(),
         corner_radius: 12,
         font_size: 15,
         compact_rows: true,
         alternating_rows: false,
     });
-    assert!(obsidian.contains("rgba(11, 13, 18, 0.450)"));
-    assert!(obsidian.contains("#a78bfa"));
-    assert!(obsidian.contains("border-radius: 12px;"));
-    assert!(obsidian.contains("font-size: 15px;"));
-    assert!(!obsidian.contains("nth-child(even)"));
+    assert!(daylight.contains("alpha(rgb(240, 242, 235), 0.450)"));
+    assert!(daylight.contains("rgb(183, 154, 214)"));
+    assert!(daylight.contains("border-radius: 12px;"));
+    assert!(daylight.contains("font-size: 15px;"));
+    assert!(!daylight.contains("nth-child(even)"));
 
-    let aurora = build_theme_css(&ThemeOptions {
-        opacity: 0.80,
-        preset: "aurora".into(),
-        ..Default::default()
-    });
-    assert!(aurora.contains("rgba(14, 29, 34, 0.800)"));
+    let storm = build_theme_css(&ThemeOptions { alternating_rows: true, ..Default::default() });
+    assert!(storm.contains("alpha(rgb(47, 55, 53), 1.000)"));
+    assert!(storm.contains("nth-child(even)"));
 
-    let rose = build_theme_css(&ThemeOptions {
-        opacity: 0.80,
-        preset: "rose".into(),
-        ..Default::default()
-    });
-    assert!(rose.contains("rgba(34, 20, 30, 0.800)"));
-
-    let native = build_theme_css(&ThemeOptions {
-        opacity: 0.82,
-        preset: "native".into(),
-        ..Default::default()
-    });
-    assert!(native.contains("alpha(@theme_bg_color, 0.820)"));
+    let system = build_theme_css(&ThemeOptions { opacity: 0.82, preset: "system".into(), ..Default::default() });
+    assert!(system.contains("alpha(@theme_bg_color, 0.820)"));
 }
 
 #[test]
-fn test_folder_color_store_and_sdf_icon() {
-    use thunder_fm::config::folder_colors::{
-        render_folder_icon_rgba, swatch_by_id, FolderColorStore,
-    };
+fn test_folder_color_store() {
+    use thunder_fm::config::folder_colors::FolderColorStore;
 
     let tmp = TempDir::new().unwrap();
     let json_path = tmp.path().join("folder_colors.json");
@@ -706,25 +681,6 @@ fn test_folder_color_store_and_sdf_icon() {
     // Clear color
     reloaded.set_many_sync(std::slice::from_ref(&proj), None).unwrap();
     assert!(reloaded.get(&proj).is_none());
-
-    // Pure-Rust SDF icon renderer check
-    let sw = swatch_by_id("pink").unwrap();
-    let rgba = render_folder_icon_rgba(sw, 64);
-    assert_eq!(rgba.len(), 64 * 64 * 4);
-    // Corner pixel is transparent; center pixel is opaque pink-tinted
-    assert_eq!(rgba[3], 0);
-    let mid = (32 * 64 + 32) * 4;
-    assert!(rgba[mid + 3] > 240);
-    assert!(rgba[mid] > rgba[mid + 1]); // red channel > green channel for pink
-
-    // Pure-Rust RGBA swatch dot check
-    use thunder_fm::config::folder_colors::render_dot_rgba;
-    let dot = render_dot_rgba([56, 189, 248], 22, true);
-    assert_eq!(dot.len(), 22 * 22 * 4);
-    assert_eq!(dot[3], 0); // transparent corner
-    let dot_mid = (11 * 22 + 11) * 4;
-    assert!(dot[dot_mid + 3] > 240); // opaque center
-    assert!(dot[dot_mid + 2] > dot[dot_mid]); // blue > red
 }
 
 #[tokio::test]

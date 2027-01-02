@@ -7,12 +7,13 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use gtk4::{
     gdk, gio, glib, Align, Application, ApplicationWindow, Box as GtkBox, Button, EventControllerKey, GestureClick, HeaderBar,
-    Label, MenuButton, Orientation, Overlay, Paned, Popover, ProgressBar, Revealer, ScrolledWindow, ToggleButton, Window,
+    Label, MenuButton, Orientation, Overlay, Paned, Popover, ProgressBar, Revealer, ScrolledWindow, Window,
 };
 
 use crate::config::SessionState;
 use crate::fs::scanner::query_disk_usage_sync;
 use crate::fs::{format_bytes, SortOrder};
+use crate::ui::action_bar::ActionBar;
 use crate::ui::cells::Column;
 use crate::ui::context::{AppContext, AppEvent};
 use crate::ui::dialogs::{self, JobsPanel, Style};
@@ -21,6 +22,7 @@ use crate::ui::jobs::Toast;
 use crate::ui::keys::{candidates, Accel};
 use crate::ui::location::Location;
 use crate::ui::pane::{FilePane, PaneEvent, PaneSetup, Sort, ViewMode};
+use crate::ui::shelf::Shelf;
 use crate::ui::sidebar::{Sidebar, SidebarAction};
 use crate::ui::terminal_drawer::TerminalDrawer;
 
@@ -44,12 +46,13 @@ pub struct WindowInner {
     pub(super) sidebar: Rc<Sidebar>,
     pub(super) inspector: Inspector,
     pub(super) terminal: TerminalDrawer,
-    title: Label,
+    shelf: Rc<Shelf>,
+    pub(super) action_bar: ActionBar,
     vim_badge: Label,
+    view_button: MenuButton,
     menu_button: MenuButton,
     jobs_button: MenuButton,
     jobs_panel: JobsPanel,
-    status_items: Label,
     status_selected: Label,
     status_disk: Label,
     status_job: GtkBox,
@@ -141,36 +144,21 @@ impl ThunderWindow {
             b.set_focus_on_click(false);
             b
         };
-        let toggle = |icon: &str, tip: &str, action: &str| {
-            let b = ToggleButton::builder().icon_name(icon).focus_on_click(false).build();
-            b.set_tooltip_text(Some(&ctx.keys.tooltip(tip, action)));
-            b.set_action_name(Some(&format!("win.{action}")));
-            b
-        };
 
-        // Title bar
+        // Title bar. What is shown has its name above the files, so there is none here.
         let header = HeaderBar::new();
-        header.add_css_class("thunder-header");
+        header.set_title_widget(Some(&GtkBox::new(Orientation::Horizontal, 0)));
         let nav = GtkBox::new(Orientation::Horizontal, 2);
-        nav.append(&toggle("sidebar-show-symbolic", "Sidebar", "sidebar"));
         nav.append(&button("go-previous-symbolic", "Back", "back"));
         nav.append(&button("go-next-symbolic", "Forward", "forward"));
         nav.append(&button("go-up-symbolic", "Up", "up"));
-        nav.append(&button("folder-new-symbolic", "New folder", "new-folder"));
-        header.pack_start(&nav);
-        let title = Label::builder().ellipsize(gtk4::pango::EllipsizeMode::Middle).css_classes(["heading"]).build();
-        header.set_title_widget(Some(&title));
 
         let vim_badge = Label::builder().label("VIM").css_classes(["thunder-vim-badge"]).valign(Align::Center).build();
-        let views = GtkBox::new(Orientation::Horizontal, 0);
-        views.add_css_class("linked");
-        views.append(&toggle("view-list-symbolic", "List", "view-list"));
-        views.append(&toggle("view-grid-symbolic", "Icons", "view-grid"));
-        views.append(&toggle("view-app-grid-symbolic", "Compact", "view-compact"));
-        let menu_button = |icon: &str, tip: &str| {
-            MenuButton::builder().icon_name(icon).tooltip_text(tip).focus_on_click(false).build()
+        let menu_button = |label: &str| {
+            // Without the arrow that GTK puts behind a label.
+            MenuButton::builder().child(&Label::new(Some(label))).focus_on_click(false).build()
         };
-        let jobs_button = menu_button("emblem-synchronizing-symbolic", "File operations");
+        let jobs_button = menu_button("Operations");
         let jobs_panel = JobsPanel::new(ctx);
         let jobs_scroll = ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -180,41 +168,48 @@ impl ThunderWindow {
             .child(&jobs_panel.widget)
             .build();
         jobs_button.set_popover(Some(&Popover::builder().child(&jobs_scroll).build()));
-        let look_button = menu_button("preferences-desktop-appearance-symbolic", "Appearance");
-        let c = ctx.clone();
-        look_button.set_create_popup_func(move |b| b.set_popover(Some(&crate::ui::appearance::popover(&c))));
-        let main_menu = menu_button("open-menu-symbolic", &ctx.keys.tooltip("Main menu", "menu"));
+        let view_button = menu_button("View");
+        view_button.set_menu_model(Some(&crate::ui::menu::view_menu(ctx)));
+        let main_menu = menu_button("Menu");
+        main_menu.set_tooltip_text(Some(&ctx.keys.tooltip("Main menu", "menu")));
         main_menu.set_menu_model(Some(&crate::ui::menu::main_menu(ctx)));
-
-        let tools = GtkBox::new(Orientation::Horizontal, 4);
-        tools.append(&vim_badge);
-        tools.append(&button("edit-find-symbolic", "Filter or search", "filter"));
-        tools.append(&views);
-        tools.append(&toggle("view-dual-symbolic", "Two panes", "split"));
-        tools.append(&toggle("view-reveal-symbolic", "Preview", "preview"));
-        tools.append(&toggle("utilities-terminal-symbolic", "Terminal", "terminal"));
-        tools.append(&jobs_button);
-        tools.append(&look_button);
-        tools.append(&main_menu);
-        header.pack_end(&tools);
+        // They open like the menus of a menu bar, below the start of the word.
+        for menu in [&view_button, &main_menu, &jobs_button].into_iter().filter_map(|b| b.popover()) {
+            menu.set_has_arrow(false);
+            menu.set_halign(Align::Start);
+        }
+        let search = Button::with_label("Search");
+        search.set_tooltip_text(Some(&ctx.keys.tooltip("Search in this folder and those below it", "search")));
+        search.set_action_name(Some("win.search"));
+        search.set_focus_on_click(false);
+        let words = GtkBox::new(Orientation::Horizontal, 0);
+        words.append(&view_button);
+        words.append(&search);
+        words.append(&main_menu);
+        words.append(&jobs_button);
+        words.append(&vim_badge);
+        words.set_margin_start(8);
+        nav.append(&words);
+        header.pack_start(&nav);
         window.set_titlebar(Some(&header));
 
-        // Status bar
+        // Commands for what is selected, and facts about it
         let status = GtkBox::new(Orientation::Horizontal, 14);
-        status.add_css_class("thunder-statusbar");
-        let (status_items, status_selected, status_disk) = (status_label(), status_label(), status_label());
-        status_selected.set_hexpand(true);
-        status_items.set_ellipsize(gtk4::pango::EllipsizeMode::None);
+        status.add_css_class("thunder-actions");
+        let action_bar = ActionBar::new(ctx);
+        let (status_selected, status_disk) = (status_label(), status_label());
+        status_selected.add_css_class("thunder-status-selected");
+        status_disk.add_css_class("thunder-status");
         status_disk.set_ellipsize(gtk4::pango::EllipsizeMode::None);
         let status_job = GtkBox::new(Orientation::Horizontal, 8);
         let status_job_label = status_label();
         status_job_label.set_max_width_chars(44);
         let status_job_bar = ProgressBar::builder().valign(Align::Center).width_request(120).build();
-        status_job_bar.add_css_class("thunder-disk-bar");
+        status_job_bar.add_css_class("thunder-bar");
         status_job.append(&status_job_label);
         status_job.append(&status_job_bar);
         status_job.set_visible(false);
-        status.append(&status_items);
+        status.append(&action_bar.widget);
         status.append(&status_selected);
         status.append(&status_job);
         status.append(&status_disk);
@@ -277,6 +272,12 @@ impl ThunderWindow {
                     }
                 }
             });
+            let to_window = weak.clone();
+            let shelf = Shelf::new(ctx, &window, move |path| {
+                if let (Some(w), Some(dir)) = (to_window.upgrade().map(Self), path.parent()) {
+                    w.pane().open_and_select(Location::Dir(dir.to_path_buf()), vec![path.clone()]);
+                }
+            });
             WindowInner {
                 ctx: ctx.clone(),
                 window: window.clone(),
@@ -288,12 +289,13 @@ impl ThunderWindow {
                 sidebar,
                 inspector: Inspector::new(ctx),
                 terminal,
-                title,
+                shelf,
+                action_bar,
                 vim_badge,
+                view_button,
                 menu_button: main_menu,
                 jobs_button,
                 jobs_panel,
-                status_items,
                 status_selected,
                 status_disk,
                 status_job,
@@ -323,6 +325,7 @@ impl ThunderWindow {
         me.main_split.set_end_child(Some(&right));
         let outer = GtkBox::new(Orientation::Vertical, 0);
         outer.append(&me.main_split);
+        outer.append(&me.shelf.widget);
         outer.append(&status);
         window.set_child(Some(&outer));
 
@@ -425,6 +428,11 @@ impl ThunderWindow {
             } else {
                 p.widget.remove_css_class("thunder-pane-active");
             }
+            if self.split.get() && i != self.active.get() {
+                p.widget.add_css_class("thunder-pane-idle");
+            } else {
+                p.widget.remove_css_class("thunder-pane-idle");
+            }
         }
     }
 
@@ -509,8 +517,6 @@ impl ThunderWindow {
     fn location_changed(&self) {
         let l = self.pane().location();
         let title = l.title();
-        self.title.set_text(&title);
-        self.title.set_tooltip_text(Some(&l.display()));
         self.window.set_title(Some(&format!("{title} — Thunder")));
         self.sidebar.set_active(&l);
         self.terminal.sync_dir(&l.nearest_folder());
@@ -521,9 +527,7 @@ impl ThunderWindow {
 
     fn contents_changed(&self) {
         let pane = self.pane();
-        let (items, selected) = pane.summary();
-        self.status_items.set_text(&items);
-        self.status_selected.set_text(&selected);
+        self.status_selected.set_text(&pane.summary().1);
         self.update_actions();
         self.update_inspector();
     }
@@ -567,6 +571,11 @@ impl ThunderWindow {
         self.sidebar.app_event(event);
         match event {
             AppEvent::Jobs => self.jobs_changed(),
+            AppEvent::Shelf | AppEvent::Icons | AppEvent::FolderColors => {
+                self.shelf.update();
+                self.update_actions();
+                self.save_later();
+            }
             AppEvent::DirDirty(_) | AppEvent::Devices => self.update_disk_usage(),
             _ => {}
         }
@@ -577,6 +586,8 @@ impl ThunderWindow {
         let jobs = self.ctx.jobs.list();
         let running: Vec<_> = jobs.iter().filter(|j| !j.status.is_finished()).collect();
         self.status_job.set_visible(!running.is_empty());
+        self.jobs_button.set_visible(!jobs.is_empty());
+        self.update_actions();
         if running.is_empty() {
             self.jobs_button.remove_css_class("thunder-busy");
         } else {
@@ -640,6 +651,19 @@ impl ThunderWindow {
 
     pub(super) fn open_menu(&self) {
         self.menu_button.popup();
+    }
+
+    /// Opens the settings for the look below the button of the view menu.
+    pub(super) fn open_appearance(&self) {
+        let pop = crate::ui::appearance::popover(&self.ctx);
+        pop.set_parent(&self.view_button);
+        pop.set_has_arrow(false);
+        pop.set_halign(Align::Start);
+        pop.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        pop.popup();
     }
 
     pub(super) fn set_vim(&self, on: bool) {

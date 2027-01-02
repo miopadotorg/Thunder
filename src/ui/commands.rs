@@ -13,7 +13,7 @@ use crate::fs::ops::{count_items, FileOpKind};
 use crate::fs::scanner::read_entry;
 use crate::fs::util::split_name;
 use crate::fs::{trash, FileEntry, SortOrder};
-use crate::ui::appearance::THEMES;
+use crate::ui::action_bar::{self, Situation};
 use crate::ui::cells::Column;
 use crate::ui::clipboard;
 use crate::ui::dialogs::{self, NamePrompt, Style};
@@ -23,13 +23,13 @@ use crate::ui::location::Location;
 use crate::ui::menu::{self, PaneMenu};
 use crate::ui::open::{self, RunChoice};
 use crate::ui::pane::{FilePane, ViewMode};
+use crate::ui::theme::{themes, ACCENTS};
 use crate::ui::window::{parse_sort_column, windows, Start, ThunderWindow};
-use crate::ui::ACCENT_SWATCHES;
 
 /// Commands that need selected items.
 const NEEDS_SELECTION: &[&str] = &[
     "open", "open-in-tab", "open-in-window", "copy", "cut", "duplicate", "link", "rename", "trash", "delete", "restore",
-    "compress", "copy-to-other-pane", "move-to-other-pane", "open-with-other",
+    "compress", "copy-to-other-pane", "move-to-other-pane", "open-with-other", "shelve",
 ];
 
 /// Names the items in a question.
@@ -231,6 +231,13 @@ impl ThunderWindow {
         });
         self.add("copy-to-other-pane", |w| w.send_to_other_pane(gdk::DragAction::COPY));
         self.add("move-to-other-pane", |w| w.send_to_other_pane(gdk::DragAction::MOVE));
+        self.add("shelve", |w| {
+            w.ctx.add_to_shelf(w.pane().selected_paths());
+            w.pane().select_none();
+        });
+        self.add("shelf-copy", |w| w.empty_shelf(gdk::DragAction::COPY));
+        self.add("shelf-move", |w| w.empty_shelf(gdk::DragAction::MOVE));
+        self.add("shelf-clear", |w| w.ctx.edit_shelf(Vec::clear));
         self.add("properties", |w| w.properties());
         self.add("run", |w| {
             let Some(e) = w.pane().selected().first().cloned() else { return };
@@ -306,6 +313,8 @@ impl ThunderWindow {
             }
         });
 
+        self.add("appearance", |w| w.open_appearance());
+
         // Tools
         self.add_toggle("vim-mode", session.vim_mode, |w| {
             let on = !w.is_on("vim-mode");
@@ -366,7 +375,7 @@ impl ThunderWindow {
         set(&["open-in-tab", "open-in-window"], places);
         let here = ["new-folder", "new-file", "new-from-template", "paste", "paste-link", "bookmark", "bulk-rename", "custom"];
         set(&here, dir);
-        set(&["cut", "duplicate", "link", "rename", "compress", "run", "open-with", "open-with-other"], dir && any);
+        set(&["cut", "duplicate", "link", "rename", "compress", "shelve", "run", "open-with", "open-with-other"], dir && any);
         set(&["paste-into", "bookmark-selected"], dir && any && selected.iter().all(|e| e.is_dir));
         set(&["show-in-folder"], dir && any);
         set(&["trash", "delete"], (dir || in_trash) && any);
@@ -377,6 +386,17 @@ impl ThunderWindow {
         set(&["move-to-other-pane"], other && any && dir);
         set(&["properties"], any || !in_trash);
         set(&["copy-path"], !in_archive && (any || dir));
+        let shelf = !self.ctx.session.borrow().shelf.is_empty();
+        set(&["shelf-copy", "shelf-move"], shelf && dir);
+        set(&["shelf-clear"], shelf);
+        self.action_bar.show(action_bar::commands(&Situation {
+            location: &l,
+            selected: selected.len(),
+            archives,
+            split: self.is_split(),
+            searching: pane.is_searching(),
+            can_undo: self.ctx.runtime.ops.history.can_undo(),
+        }));
     }
 
     /// Why a command cannot be used now, if that is worth saying.
@@ -387,6 +407,7 @@ impl ThunderWindow {
         }
         Some(match pane.location() {
             _ if NEEDS_SELECTION.contains(&command) && pane.selected().is_empty() => "Nothing is selected",
+            _ if command.starts_with("shelf-") && self.ctx.session.borrow().shelf.is_empty() => "The shelf is empty",
             _ if command.ends_with("-other-pane") => "The other pane has to show a folder",
             _ if command.starts_with("open-in-") => "Only folders can be opened this way",
             Location::Archive { .. } => "This is not possible inside an archive",
@@ -684,6 +705,40 @@ impl ThunderWindow {
         }
     }
 
+    /// Copies or moves what is on the shelf into the folder shown. Copied files stay on it, as
+    /// they may be wanted in another place too.
+    fn empty_shelf(&self, action: gdk::DragAction) {
+        let Location::Dir(dir) = self.pane().location() else { return };
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            let all = me.ctx.shelf();
+            let split = me.ctx.blocking(move || all.into_iter().partition::<Vec<_>, _>(|p| p.symlink_metadata().is_ok()));
+            let Some((files, gone)) = split.await else { return };
+            if !gone.is_empty() {
+                me.ctx.edit_shelf(|list| list.retain(|p| !gone.contains(p)));
+                me.toast(&format!("{} on the shelf did not exist any more", count_items(gone.len())));
+            }
+            if files.is_empty() {
+                return;
+            }
+            let (pane, ctx, sources) = (me.pane(), me.ctx.clone(), files.clone());
+            me.ctx.transfer(files, Dest::Folder(dir), action, move |job| {
+                if job.results.iter().any(|r| r.parent() == pane.location().folder()) {
+                    pane.select_when_there(job.results.clone());
+                }
+                if action == gdk::DragAction::MOVE {
+                    // The shelf follows files that are moved, so they may be on it by either name.
+                    let arrived = job.results.clone();
+                    glib::spawn_future_local(async move {
+                        let left = ctx.blocking(move || sources.into_iter().filter(|p| p.symlink_metadata().is_err()).collect::<Vec<_>>());
+                        let left = left.await.unwrap_or_default();
+                        ctx.edit_shelf(|list| list.retain(|p| !left.contains(p) && !arrived.contains(p)));
+                    });
+                }
+            });
+        });
+    }
+
     fn run_custom_on(&self, id: &str, files: Vec<FileEntry>, dir: PathBuf) {
         let action = self.ctx.actions.borrow().iter().find(|a| a.id == id).cloned();
         let Some(action) = action else { return };
@@ -894,6 +949,11 @@ impl ThunderWindow {
                 Ok(())
             }
             "rename" => run(if self.pane().selected().is_empty() { "bulk-rename" } else { "rename" }),
+            "icons" => {
+                let id = one_of(&mut ["thunder", "system"].into_iter())?;
+                ctx.set_own_icons(id == "thunder");
+                Ok(())
+            }
             "opacity" => {
                 let v = arg.trim_end_matches('%').parse::<f64>().ok();
                 let v = v.map(|v| if v > 1.0 { v / 100.0 } else { v }).filter(|v| (0.45..=1.0).contains(v));
@@ -902,12 +962,12 @@ impl ThunderWindow {
                 Ok(())
             }
             "theme" => {
-                let id = one_of(&mut THEMES.iter().map(|t| t.0))?;
+                let id = one_of(&mut themes().map(|t| t.0))?;
                 ctx.change_look(|t| t.preset = id);
                 Ok(())
             }
             "accent" => {
-                let id = one_of(&mut ACCENT_SWATCHES.iter().map(|a| a.0))?;
+                let id = one_of(&mut ACCENTS.iter().map(|a| a.0))?;
                 ctx.change_look(|t| t.accent = id);
                 Ok(())
             }

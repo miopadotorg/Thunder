@@ -59,7 +59,7 @@ pub fn add_color_row(ctx: &AppContext, pop: &PopoverMenu, paths: Vec<PathBuf>) {
         });
     };
     for s in FOLDER_SWATCHES {
-        let b = make_swatch_button(s.id, s.label, s.tab_rgb, current == Some(s.id), &ctx.icon_cache);
+        let b = make_swatch_button(s.label, s.rgb, current == Some(s.id), &ctx.icons);
         on_click(&b, Some(s.id));
         row.append(&b);
     }
@@ -162,7 +162,8 @@ pub fn pane_menu(ctx: &AppContext, m: &PaneMenu) -> gio::Menu {
                 .cmd("Cut", "cut")
                 .cmd("Copy", "copy")
                 .cmd_if(one && all_dirs, "Paste Into Folder", "paste-into")
-                .cmd(if one { "Copy Path" } else { "Copy Paths" }, "copy-path");
+                .cmd(if one { "Copy Path" } else { "Copy Paths" }, "copy-path")
+                .cmd("Put on the Shelf", "shelve");
             b.section()
                 .cmd(if one { "Rename…" } else { "Rename All…" }, "rename")
                 .cmd("Duplicate", "duplicate")
@@ -200,18 +201,10 @@ fn background_menu(b: &Builder, m: &PaneMenu) {
     }
     b.section().cmd("Paste", "paste").cmd("Paste as Links", "paste-link");
     b.section().cmd("Select All", "select-all").cmd("Select by Pattern…", "select-pattern");
-    let sort = Section { ctx: b.ctx, menu: gio::Menu::new() };
-    sort.with("Name", "sort-by", "name");
-    for c in Column::ALL {
-        sort.with(c.title(), "sort-by", c.id());
-    }
-    let order = gio::Menu::new();
-    order.append(Some("Reverse Order"), Some("win.sort-descending"));
-    sort.menu.append_section(None, &order);
     let view = Section { ctx: b.ctx, menu: gio::Menu::new() };
     view.cmd("List", "view-list").cmd("Icons", "view-grid").cmd("Compact", "view-compact");
     let s = b.section();
-    s.menu.append_submenu(Some("Sort By"), &sort.menu);
+    s.menu.append_submenu(Some("Sort By"), &sort_menu(b.ctx));
     s.menu.append_submenu(Some("View"), &view.menu);
     s.cmd("Show Hidden Files", "show-hidden");
     if let Some(here) = &m.here {
@@ -267,14 +260,42 @@ fn custom_actions(b: &Builder, entries: &[FileEntry]) {
     }
 }
 
-/// The menu behind the button at the end of the title bar.
+/// How files are shown, and which parts the window has.
+pub fn view_menu(ctx: &AppContext) -> gio::Menu {
+    let b = Builder { ctx, menu: gio::Menu::new() };
+    b.section().cmd("List", "view-list").cmd("Icons", "view-grid").cmd("Compact", "view-compact");
+    b.section().cmd("Larger", "zoom-in").cmd("Smaller", "zoom-out");
+    b.section().menu.append_submenu(Some("Sort By"), &sort_menu(ctx));
+    b.section()
+        .cmd("Sidebar", "sidebar")
+        .cmd("Two Panes", "split")
+        .cmd("Preview", "preview")
+        .cmd("Terminal", "terminal");
+    b.section().cmd("Hidden Files", "show-hidden");
+    b.section().cmd("Appearance…", "appearance");
+    b.menu
+}
+
+fn sort_menu(ctx: &AppContext) -> gio::Menu {
+    let sort = Section { ctx, menu: gio::Menu::new() };
+    sort.with("Name", "sort-by", "name");
+    for c in Column::ALL {
+        sort.with(c.title(), "sort-by", c.id());
+    }
+    let order = gio::Menu::new();
+    order.append(Some("Reverse Order"), Some("win.sort-descending"));
+    sort.menu.append_section(None, &order);
+    sort.menu
+}
+
+/// The menu for the program and the window.
 pub fn main_menu(ctx: &AppContext) -> gio::Menu {
     let b = Builder { ctx, menu: gio::Menu::new() };
     b.section().cmd("New Window", "new-window").cmd("New Tab", "new-tab").cmd("Reopen Closed Tab", "reopen-tab");
     b.section().cmd("New Folder…", "new-folder").cmd("New File…", "new-file");
     b.section().cmd("Undo", "undo").cmd("Redo", "redo");
     b.section().cmd("Search in Subfolders", "search").cmd("Select by Pattern…", "select-pattern").cmd("Rename All…", "bulk-rename");
-    b.section().cmd("Show Hidden Files", "show-hidden").cmd("Vim Keys", "vim-mode");
+    b.section().cmd("Vim Keys", "vim-mode");
     b.section().cmd("Connect to Server…", "connect-server").cmd("Custom Actions…", "custom-actions");
     b.section().cmd("Keyboard Shortcuts", "shortcuts").cmd("About Thunder", "about");
     b.menu

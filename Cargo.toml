@@ -2,7 +2,7 @@
 name = "thunder-fm"
 version = "0.1.0"
 edition = "2021"
-description = "Ultra-fast, native Linux GTK4 dual-pane file manager inspired by Thunar"
+description = "A GTK4 file manager for Linux with its own look, two panes and a shelf for files"
 license = "AGPL-3.0-or-later"
 
 [dependencies]

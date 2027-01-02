@@ -1,13 +1,15 @@
 // src/ui/cells.rs — The widget that shows one file in any of the views
 use std::cell::{Cell, OnceCell, RefCell};
+use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, glib, pango, Align, Image, Label, ListItem, Orientation, Overlay};
 
-use crate::fs::{format_bytes, format_mode, format_timestamp, FileEntry, FileKind, UNKNOWN_TIME};
+use crate::fs::{format_bytes, format_mode, format_recent, format_timestamp, FileEntry, FileKind, UNKNOWN_TIME};
 use crate::ui::context::AppContext;
 use crate::ui::file_object::{ChildCount, ThunderFileObject};
+use crate::ui::icons::Fill;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellKind {
@@ -59,7 +61,7 @@ impl Column {
 
     pub fn width(self) -> i32 {
         match self {
-            Column::Size => 84,
+            Column::Size => 98,
             Column::Type => 130,
             Column::Modified | Column::Deleted => 134,
             Column::Permissions => 110,
@@ -80,6 +82,8 @@ mod imp {
         pub label: OnceCell<Label>,
         pub icon_px: Cell<i32>,
         pub show_hidden: Cell<bool>,
+        /// Size of the largest file in the list, for the bars in the size column.
+        pub largest: OnceCell<Rc<Cell<u64>>>,
         pub item: RefCell<Option<ThunderFileObject>>,
         pub handler: RefCell<Option<glib::SignalHandlerId>>,
         pub list_item: glib::WeakRef<ListItem>,
@@ -93,7 +97,30 @@ mod imp {
     }
 
     impl ObjectImpl for FileCell {}
-    impl WidgetImpl for FileCell {}
+    impl WidgetImpl for FileCell {
+        fn snapshot(&self, snapshot: &gtk4::Snapshot) {
+            self.draw_size_bar(snapshot);
+            self.parent_snapshot(snapshot);
+        }
+    }
+
+    impl FileCell {
+        /// Shows behind the number how large the file is, compared to the largest one in the list.
+        fn draw_size_bar(&self, snapshot: &gtk4::Snapshot) {
+            if self.kind.get() != Some(CellKind::Text(Column::Size)) {
+                return;
+            }
+            let size = self.item.borrow().as_ref().map_or(0, |o| o.with_entry(|e| if e.is_dir { 0 } else { e.size_bytes }));
+            let largest = self.largest.get().map_or(0, |l| l.get());
+            let (w, h) = (self.obj().width() as f32, self.obj().height() as f32);
+            let wide = (w as f64 * size as f64 / largest.max(1) as f64).min(w as f64) as f32;
+            if wide >= 1.0 {
+                let color = self.obj().color().with_alpha(0.16);
+                snapshot.append_color(&color, &gtk4::graphene::Rect::new(0.0, 0.0, wide.round(), h));
+            }
+        }
+    }
+
     impl BoxImpl for FileCell {}
 }
 
@@ -104,13 +131,14 @@ glib::wrapper! {
 }
 
 impl FileCell {
-    pub fn new(ctx: &AppContext, kind: CellKind, icon_px: i32, show_hidden: bool) -> Self {
+    pub fn new(ctx: &AppContext, kind: CellKind, icon_px: i32, show_hidden: bool, largest: &Rc<Cell<u64>>) -> Self {
         let cell: Self = glib::Object::new();
         let imp = cell.imp();
         let _ = imp.ctx.set(ctx.clone());
         imp.kind.set(Some(kind));
         imp.icon_px.set(icon_px);
         imp.show_hidden.set(show_hidden);
+        let _ = imp.largest.set(largest.clone());
 
         let label = Label::new(None);
         if let CellKind::Text(column) = kind {
@@ -139,6 +167,10 @@ impl FileCell {
                     cell.add_css_class("thunder-grid-card");
                     label.set_wrap(true);
                     label.set_wrap_mode(pango::WrapMode::WordChar);
+                    // A hyphen that is not part of the name would be misleading.
+                    let whole = pango::AttrList::new();
+                    whole.insert(pango::AttrInt::new_insert_hyphens(false));
+                    label.set_attributes(Some(&whole));
                     label.set_lines(3);
                     label.set_justify(gtk4::Justification::Center);
                     let chars = (icon_px / 7).clamp(11, 30);
@@ -247,8 +279,13 @@ impl FileCell {
                 ctx.want_child_count(self, &obj, imp.show_hidden.get());
             }
             let text = column_text(column, &obj, &entry);
-            label.set_tooltip_text(if column == Column::Location { Some(&text) } else { None });
+            label.set_tooltip_text(match column {
+                Column::Location => Some(text.clone()),
+                Column::Modified if !text.is_empty() => Some(format_timestamp(entry.modified_ts)),
+                _ => None,
+            }.as_deref());
             label.set_text(&text);
+            self.queue_draw();
             return;
         }
 
@@ -264,10 +301,16 @@ impl FileCell {
         let (Some(icon), Some(emblem)) = (imp.icon.get(), imp.emblem.get()) else { return };
         emblem.set_visible(matches!(entry.kind, FileKind::Symlink | FileKind::BrokenSymlink));
         let px = (imp.icon_px.get() * self.scale_factor()).max(16) as u32;
-        let folder = if entry.is_dir { ctx.folder_texture(&entry.path, px) } else { None };
-        if let Some(tex) = folder {
+        let fill = match obj.child_count() {
+            ChildCount::Known(n) => Fill::of(n),
+            _ => Fill::Closed,
+        };
+        if entry.is_dir && ctx.own_icons() {
+            ctx.want_child_count(self, &obj, imp.show_hidden.get());
+        }
+        if let Some(tex) = obj.thumbnail().filter(|_| !entry.is_dir) {
             icon.set_paintable(Some(&tex));
-        } else if let Some(tex) = obj.thumbnail().filter(|_| !entry.is_dir) {
+        } else if let Some(tex) = ctx.picture(&entry, fill, imp.icon_px.get(), px) {
             icon.set_paintable(Some(&tex));
         } else {
             icon.set_from_gicon(&ctx.icon_for(&entry));
@@ -287,7 +330,7 @@ pub fn column_text(column: Column, obj: &ThunderFileObject, entry: &FileEntry) -
         Column::Size => format_bytes(entry.size_bytes),
         Column::Type => entry.display_type().to_string(),
         Column::Modified if entry.modified_ts == UNKNOWN_TIME => String::new(),
-        Column::Modified => format_timestamp(entry.modified_ts),
+        Column::Modified => format_recent(entry.modified_ts, glib::real_time() / 1_000_000),
         Column::Permissions => format_mode(entry.mode),
         Column::Location => obj.origin().location,
         Column::Deleted => obj.origin().deleted,
@@ -322,12 +365,12 @@ pub fn first_cell(w: &gtk4::Widget) -> Option<FileCell> {
 }
 
 /// A factory that fills a view with `FileCell`s.
-pub fn factory(ctx: &AppContext, kind: CellKind, icon_px: i32, show_hidden: bool) -> gtk4::SignalListItemFactory {
+pub fn factory(ctx: &AppContext, kind: CellKind, icon_px: i32, show_hidden: bool, largest: &Rc<Cell<u64>>) -> gtk4::SignalListItemFactory {
     let f = gtk4::SignalListItemFactory::new();
-    let ctx = ctx.clone();
+    let (ctx, largest) = (ctx.clone(), largest.clone());
     f.connect_setup(move |_, item| {
         if let Some(item) = item.downcast_ref::<ListItem>() {
-            item.set_child(Some(&FileCell::new(&ctx, kind, icon_px, show_hidden)));
+            item.set_child(Some(&FileCell::new(&ctx, kind, icon_px, show_hidden, &largest)));
         }
     });
     let cell = |item: &glib::Object| {
